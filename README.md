@@ -274,7 +274,7 @@ Object body expansion remains controlled by `typeLiteralLayout`, so disabling it
 
 The rule covers nested types and signatures within type and interface declarations, including exported, ambient, namespace, function-local, and Vue script declarations. Unions in variable and class-field annotations, function parameters and return types, generic calls, `as`, and `satisfies` outside these declarations keep their layout through this rule, including existing multiline unions. Other enabled rules remain independent.
 
-Variant order, content, grouping, required parentheses, comment connections, and protected comment gaps are preserved. Unions with tokens on a line covered by `@ts-ignore` or `@ts-expect-error`, including block-comment directives, keep their layout even when `commentSpacing` is disabled. Nested layout changes affect surrounding declaration and statement spacing in the same formatting run.
+Worsier keeps variant order, content, grouping, required parentheses, comment connections and protected comment gaps. It avoids adding a leading pipe directly after a nullable type prefix such as `?A | B`, even in `"always"` mode. Oxc would read `? | A | B` as a different type. Unions with tokens on a line covered by `@ts-ignore` or `@ts-expect-error`, including block-comment directives, keep their layout even when `commentSpacing` is disabled. Nested layout changes affect surrounding declaration and statement spacing in the same formatting run.
 
 Set `unionLayout` to `"off"` to preserve union layout through this rule. Upgrading from a version with broader union layout leaves annotations outside declarations unchanged through this rule; it does not restore their earlier layout. Worsier does not sort or deduplicate variants or format intersection boundaries through this rule.
 
@@ -367,14 +367,16 @@ function process(items: Item[]) {
 
 ### Semicolons
 
-Each semicolon group accepts `"always"`, `"asNeeded"`, or `"off"`. `"asNeeded"` removes optional semicolons and inserts a leading guard when the next statement or computed class member could otherwise be joined by automatic semicolon insertion:
+Each semicolon group accepts `"always"`, `"asNeeded"` or `"off"`. With `"asNeeded"`, Worsier removes optional semicolons. It keeps or adds a leading semicolon where the next statement or computed class member could otherwise become part of the previous one.
 
 ```ts
 const values = load()
 ;[first, second].forEach(use)
 ```
 
-Required semicolons, `for` header separators, standalone empty statements, and commas between TypeScript type members are preserved. `"off"` leaves the selected group unchanged.
+Worsier keeps required semicolons, `for` header separators, standalone empty statements and commas between TypeScript type members. It keeps a guard with the statement it protects when changing the spacing after a type alias or a directive such as `"use strict"`. It also guards V8 calls such as `%Foo(x)` so that `%` cannot become a remainder operator.
+
+If removing a semicolon leaves extra space, Worsier applies the enabled spacing rules again. `"off"` leaves the selected semicolon group unchanged.
 
 `typeMembers` also accepts an object with independent `singleLine` and `multiline` modes. Its default uses `"asNeeded"` for single-line type containers and `"always"` for multiline containers, so `{ first: number; second: string; }` becomes `{ first: number; second: string }` while multiline interfaces, object types, and mapped types keep their trailing semicolons. Each container uses its own final physical layout after other rules run. A string value remains shorthand for applying the same mode to both layouts. The semicolon ending a type alias remains controlled by `statements`; `typeMembers` controls only members inside the type.
 
@@ -414,8 +416,8 @@ const output = await format(
 
 - Worsier preserves source outside the regions controlled by enabled rules, including the independently configured import, export, interface, object-type, union, and class-member layouts.
 - Rewritten text keeps the source's LF or CRLF line endings. UTF-8 BOM and final-newline presence are preserved.
-- `verifyAst: true` reparses each rewritten script and rejects changes that do not match its input Oxc AST.
-- Formatting is idempotent: formatting an already formatted file produces no further changes.
+- With `verifyAst: true`, Worsier compares the Oxc AST of each rewritten script with the input AST. It can reuse a parse from the last layout pass only if the final text matches that parse byte for byte.
+- Formatting an already formatted file produces no further changes.
 - Set every rule to `"off"` or `false` to make formatting return the source unchanged.
 
 ## Development
@@ -428,7 +430,13 @@ On macOS, CLI tests compare ACL entries by UUID before and after file updates wi
 
 ## Performance benchmarks
 
-Import and export indentation lookups share a line index across layout passes. Punctuation passes reuse a parse when the source text stays the same. Union layout keeps one earlier revision of the source to detect cycles, so memory used for that check stays bounded as the number of passes grows.
+Layout rules share a line index for each version of a script. When a quote change shifts the text, Worsier updates the positions of syntax nodes, tokens and comments. It parses again if an escape changes in or before a directive. The original syntax tree still provides the reference for verification.
+
+When layout changes move optional semicolons, Worsier can check their new positions in the edited text. It parses again if a guard or a comment makes the decision unclear. Checks that need only the AST skip token collection. Union layout reuses the result of expanding the same text. It keeps a single earlier revision to detect cycles, so memory for cycle detection stays bounded as the number of passes grows.
+
+By default, the CLI handles a single file without starting a worker pool. With `--config` and no ignore patterns in that file, it can open large sets of files in two batches to check their identities. It still checks for duplicate targets before writing any file. An explicit `--threads` setting keeps the initial checks sequential.
+
+The [performance notes](docs/performance.md) explain the measurements behind these choices and when to revisit them.
 
 Benchmarks are manual snapshots, not release gates. The comparative suite measures Worsier, Prettier, and Oxfmt on the same small TypeScript input, TypeScript's `parser.ts`, and a pinned Outline source corpus. Run `vp run benchmark` for an ignored draft or `vp run benchmark:update` from a clean committed worktree to replace the published snapshot. See the [benchmark guide](benchmark/README.md) for the complete methodology.
 
