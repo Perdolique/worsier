@@ -447,9 +447,9 @@ Relative time normalizes each scenario to its fastest median (`1.00×`); higher 
 
 | Formatter | Small TS | TypeScript `parser.ts` | Outline project write | Project peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| Worsier 3.10.2 | 28.05 ms (1.00×) | 72.75 ms (1.67×) | 241.03 ms (1.58×) | 97.5 MiB |
-| Prettier 3.10.1 | 63.82 ms (2.28×) | 412.05 ms (9.43×) | 8.21 s (53.73×) | 479.0 MiB |
-| Oxfmt 0.80.0 | 36.09 ms (1.29×) | 43.68 ms (1.00×) | 152.84 ms (1.00×) | 108.1 MiB |
+| Worsier 3.10.3 | 32.62 ms (1.00×) | 52.71 ms (1.02×) | 238.50 ms (1.36×) | 74.5 MiB |
+| Prettier 3.10.2 | 75.21 ms (2.31×) | 460.79 ms (8.94×) | 8.35 s (47.61×) | 450.8 MiB |
+| Oxfmt 0.82.0 | 44.32 ms (1.36×) | 51.56 ms (1.00×) | 175.33 ms (1.00×) | 109.6 MiB |
 
 Environment: Mac14,6, Apple M2 Max, 12 cores, 32 GB RAM, macOS 27.0.1 arm64, Node 26.13.1.
 
