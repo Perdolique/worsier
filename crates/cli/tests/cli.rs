@@ -1046,6 +1046,44 @@ fn explicit_symbolic_links_are_rejected_without_modifying_the_target() {
 }
 
 #[test]
+fn shared_config_checks_for_aliases_across_batches_before_writing() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write(&root.join("worsier.jsonc"), "{}");
+    let source = "import{value}from'pkg';";
+    let paths = (0..128)
+        .map(|index| root.join(format!("source-{index:03}.ts")))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        write(path, source);
+    }
+    let alias = root.join("source-128.ts");
+    fs::hard_link(&paths[0], &alias).unwrap();
+
+    let output = command(root)
+        .args(["--write", "--config", "worsier.jsonc", "."])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let message = stderr(&output);
+    assert!(message.contains("identify the same file"), "{message}");
+    assert!(message.find("source-000.ts").unwrap() < message.find("source-128.ts").unwrap());
+    for path in &paths {
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
+    }
+
+    fs::remove_file(alias).unwrap();
+    let mut check = command(root);
+    check.args(["--check", "--config", "worsier.jsonc", "."]);
+    let parallel = check.output().unwrap();
+    let serial = check.args(["--threads", "1"]).output().unwrap();
+    assert_eq!(parallel.status.code(), Some(1));
+    assert_eq!(serial.status.code(), Some(1));
+    assert_eq!(stderr(&parallel).lines().count(), paths.len());
+    assert_eq!(stderr(&parallel), stderr(&serial));
+}
+
+#[test]
 fn hard_link_aliases_are_rejected_before_parallel_writes() {
     let directory = tempfile::tempdir().unwrap();
     let first = directory.path().join("a/shared.ts");
