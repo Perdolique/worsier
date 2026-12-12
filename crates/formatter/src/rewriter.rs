@@ -8,6 +8,8 @@ use class_member_spacing::ClassLayout;
 use comment_spacing::CommentSpacing;
 use union_layout::UnionLayout;
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
@@ -43,7 +45,7 @@ use oxc_ast_visit::{
         walk_with_clause,
     },
 };
-use oxc_parser::{Kind, ParseOptions, Parser, Token, config::TokensParserConfig};
+use oxc_parser::{Kind, ParseOptions, Parser, Token, config::RuntimeParserConfig};
 use oxc_span::{ContentEq, FileExtension, GetSpan, SourceType, Span};
 
 use crate::{
@@ -63,6 +65,7 @@ thread_local! {
     static TYPE_ALIAS_MULTILINE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VARIABLE_MULTILINE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOKEN_PARSER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REWRITE_PARSER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINE_BREAK_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINE_BREAK_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINE_START_INDEX_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -72,9 +75,10 @@ thread_local! {
     static STANDALONE_INDENT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RAW_INDENT_PREFIX_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LEADING_INDENT_PREFIX_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PARENTHESIS_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARENTHESIS_PREFIX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARENTHESIS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DEFERRED_IMPORT_BOUNDARY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTPUT_PARSE_REUSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CORRUPT_REWRITE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -158,51 +162,82 @@ pub(crate) fn format_script(
     let (bom, source) = source_text
         .strip_prefix(BOM)
         .map_or(("", source_text), |text| ("\u{feff}", text));
-    let allocator = Allocator::default();
-    let parsed = parse_tokens(&allocator, source, source_type)?;
-
-    if parsed.is_flow_language {
-        return Err(FormatError::UnsupportedSource {
-            message: "Flow is not supported".to_owned(),
-        });
-    }
     let type_member_semicolons = if source_type.is_typescript() {
         config.type_member_semicolons()
     } else {
         TypeMemberSemicolonConfig::off()
     };
-    if script_rules_disabled(config, type_member_semicolons) {
-        return Ok(None);
+    let needs_layout = layout_enabled(config);
+    let allocator = input_allocator(source.len());
+    let mut parsed = parse_for_rewrite(&allocator, source, source_type, needs_layout)?;
+    if parsed.is_flow_language {
+        return Err(FormatError::UnsupportedSource {
+            message: "Flow is not supported".to_owned(),
+        });
     }
 
-    let quote_rewrite = quote_style::rewrite(source, &parsed.program, config.quote_style())?;
-    let quote_source = quote_rewrite.as_deref().unwrap_or(source);
-    let rule_rewrite = if quote_rewrite.is_some() {
-        if script_rules_after_quotes_disabled(config, type_member_semicolons) {
-            None
+    let mut quote_rewrite = quote_style::rewrite(source, &parsed.program, config.quote_style())?;
+    // A final layout pass can already have parsed the result. Bind a successful
+    // comparison to its exact bytes. Any later change must pass verification again.
+    let mut verified = None;
+    let mut verify_bytes = parsed.ast_bytes()
+        + quote_rewrite
+            .as_ref()
+            .map_or(0, |quotes| quotes.escaped_bytes);
+    let rule_rewrite = if needs_layout || semicolons_enabled(config, type_member_semicolons) {
+        let quote_allocator;
+        let quote_parsed;
+        let layout_parse = if let Some(quotes) = quote_rewrite.as_mut()
+            && !quotes.apply_to(&mut parsed)
+        {
+            let text = &quotes.text;
+            quote_allocator = parsed.quote_allocator(&allocator, text, verify_bytes, needs_layout);
+            quote_parsed = parse_for_rewrite(
+                quote_allocator.as_ref().unwrap_or(&allocator),
+                text,
+                source_type,
+                needs_layout,
+            )?;
+            verify_bytes = quote_parsed.ast_bytes();
+            &quote_parsed
         } else {
-            let quote_allocator = Allocator::default();
-            let quote_parsed = parse_tokens(&quote_allocator, quote_source, source_type)?;
+            &parsed
+        };
+        let text = layout_parse.source();
+        if needs_layout {
             union_layout::rewrite(
-                quote_source,
-                &quote_parsed,
+                text,
+                layout_parse,
                 source_type,
                 newline_hint,
                 config,
                 type_member_semicolons,
+                |output| {
+                    if config.verify_ast()
+                        && output.source_text != source
+                        && parsed.program.content_eq(output)
+                    {
+                        #[cfg(test)]
+                        OUTPUT_PARSE_REUSE.set(OUTPUT_PARSE_REUSE.get() + 1);
+                        verified = Some(output.source_text.to_owned());
+                    }
+                },
+            )?
+        } else {
+            apply_semicolons(
+                text,
+                layout_parse,
+                config,
+                type_member_semicolons,
+                LayoutPass::Base,
             )?
         }
     } else {
-        union_layout::rewrite(
-            source,
-            &parsed,
-            source_type,
-            newline_hint,
-            config,
-            type_member_semicolons,
-        )?
+        None
     };
-    let rewritten = rule_rewrite.or(quote_rewrite);
+    let rewritten = rule_rewrite
+        .or(parsed.mapped_text.take())
+        .or_else(|| quote_rewrite.map(|quotes| quotes.text));
 
     let Some(mut rewritten) = rewritten else {
         return Ok(None);
@@ -211,7 +246,7 @@ pub(crate) fn format_script(
     if rewritten == source {
         return Ok(None);
     }
-    if config.verify_ast() {
+    if config.verify_ast() && verified.as_deref() != Some(rewritten.as_str()) {
         verify(
             file_name,
             source_type,
@@ -219,27 +254,43 @@ pub(crate) fn format_script(
             &parsed.program,
             &rewritten,
             config.quote_style(),
+            verify_bytes,
         )?;
     }
 
-    if bom.is_empty() {
-        return Ok(Some(rewritten));
+    if !bom.is_empty() {
+        rewritten.reserve_exact(bom.len());
+        rewritten.insert_str(0, bom);
     }
+    Ok(Some(rewritten))
+}
 
-    let mut output = String::with_capacity(bom.len() + rewritten.len());
-    output.push_str(bom);
-    output.push_str(&rewritten);
-    Ok(Some(output))
+enum LayoutPass<'a> {
+    Base,
+    Expand(&'a HashSet<u32>),
+    Final {
+        verify: &'a mut dyn FnMut(&Program<'_>),
+        reflow: &'a mut bool,
+    },
+}
+
+impl LayoutPass<'_> {
+    fn expansions(&self) -> Option<&HashSet<u32>> {
+        match self {
+            Self::Expand(selected) => Some(selected),
+            _ => None,
+        }
+    }
 }
 
 fn rewrite_after_quotes(
     source: &str,
-    parsed: &oxc_parser::ParserReturn<'_>,
+    parsed: &ParsedScript<'_>,
     source_type: SourceType,
     newline_hint: Option<&'static str>,
     config: &ResolvedConfig,
     type_member_semicolons: TypeMemberSemicolonConfig,
-    union_expansions: Option<&HashSet<u32>>,
+    pass: LayoutPass<'_>,
 ) -> Result<Option<String>, FormatError> {
     let newline = detect_newline(source, newline_hint);
     let comment_spacing = if config.comment_spacing_enabled() {
@@ -250,8 +301,7 @@ fn rewrite_after_quotes(
     let single_arrow_comma = single_arrow_comma_rule(source_type);
     let edits = rewrite_edits(
         source,
-        &parsed.program,
-        &parsed.tokens,
+        parsed,
         config.line_width(),
         newline,
         RewriteRules {
@@ -277,65 +327,85 @@ fn rewrite_after_quotes(
             statement_semicolons: config.statement_semicolons(),
             trailing_commas: config.trailing_commas(),
             single_arrow_comma,
-            union_expansions,
+            union_expansions: pass.expansions(),
         },
     )?;
     let rewritten = apply_nonempty_edits(source, &edits)?;
     let always_commas = config.trailing_commas() == TrailingCommaMode::Always;
-    let statements = config.statement_semicolons();
-    let class_members = config.class_member_semicolons();
-    let semicolons = statements != SemicolonMode::Off
-        || class_members != SemicolonMode::Off
-        || !type_member_semicolons.is_off();
+    let semicolons = semicolons_enabled(config, type_member_semicolons);
     if !always_commas && !semicolons {
         return Ok(rewritten);
     }
+    if semicolons
+        && !always_commas
+        && let Some(text) = &rewritten
+        && let Some(removals) = shifted_semicolons(
+            source,
+            parsed,
+            config,
+            type_member_semicolons,
+            text,
+            &edits,
+            &pass,
+        )
+    {
+        return Ok(apply_semicolon_edits(text, removals, pass)?.or(rewritten));
+    }
 
-    continue_rewrite(source, parsed, source_type, rewritten, |source, parsed| {
-        let commas = if always_commas {
-            let edits = trailing_comma_edits(
+    continue_rewrite(
+        source,
+        parsed,
+        source_type,
+        rewritten,
+        always_commas,
+        |source, parsed| {
+            let commas = if always_commas {
+                let edits = trailing_comma_edits(
+                    parsed,
+                    TrailingCommaMode::Always,
+                    single_arrow_comma,
+                    false,
+                );
+                apply_punctuation(source, edits, ",")?
+            } else {
+                None
+            };
+            if !semicolons {
+                return Ok(commas);
+            }
+            continue_rewrite(
                 source,
-                &parsed.program,
-                &parsed.tokens,
-                TrailingCommaMode::Always,
-                single_arrow_comma,
+                parsed,
+                source_type,
+                commas,
                 false,
-            );
-            apply_nonempty_edits(source, &edits)?
-        } else {
-            None
-        };
-        if !semicolons {
-            return Ok(commas);
-        }
-        continue_rewrite(source, parsed, source_type, commas, |source, parsed| {
-            let edits = semicolon_edits(
-                source,
-                &parsed.program,
-                &parsed.tokens,
-                statements,
-                class_members,
-                type_member_semicolons,
-            );
-            apply_nonempty_edits(source, &edits)
-        })
-    })
+                |source, parsed| {
+                    apply_semicolons(source, parsed, config, type_member_semicolons, pass)
+                },
+            )
+        },
+    )
 }
 
 // AST nodes and tokens describe one immutable snapshot. If a stage changes it,
 // parse the new snapshot. If the next stage has no edits, return the owned text.
 fn continue_rewrite(
     source: &str,
-    parsed: &oxc_parser::ParserReturn<'_>,
+    parsed: &ParsedScript<'_>,
     source_type: SourceType,
     rewritten: Option<String>,
-    stage: impl FnOnce(&str, &oxc_parser::ParserReturn<'_>) -> Result<Option<String>, FormatError>,
+    collect_tokens: bool,
+    stage: impl FnOnce(&str, &ParsedScript<'_>) -> Result<Option<String>, FormatError>,
 ) -> Result<Option<String>, FormatError> {
     let Some(rewritten) = rewritten else {
         return stage(source, parsed);
     };
-    let allocator = Allocator::default();
-    let new_parse = parse_tokens(&allocator, &rewritten, source_type)?;
+    let allocator = if collect_tokens {
+        parsed.reparse_allocator(&rewritten)
+    } else {
+        Allocator::with_capacity(parsed.ast_bytes())
+    };
+    let new_parse = parse_for_rewrite(&allocator, &rewritten, source_type, collect_tokens)?;
     Ok(stage(&rewritten, &new_parse)?.or(Some(rewritten)))
 }
 
@@ -347,39 +417,31 @@ fn apply_nonempty_edits(source: &str, edits: &[Edit]) -> Result<Option<String>, 
     }
 }
 
-fn script_rules_disabled(
-    config: &ResolvedConfig,
-    type_member_semicolons: TypeMemberSemicolonConfig,
-) -> bool {
-    config.quote_style() == QuoteStyle::Off
-        && script_rules_after_quotes_disabled(config, type_member_semicolons)
+fn layout_enabled(config: &ResolvedConfig) -> bool {
+    config.bracket_spacing().curly != BracketSpacingMode::Off
+        || config.bracket_spacing().square != BracketSpacingMode::Off
+        || config.union_layout() != UnionLayoutMode::Off
+        || config.class_member_spacing() != ClassMemberSpacingMode::Off
+        || config.comment_spacing_enabled()
+        || config.import_layout_enabled()
+        || config.export_layout_enabled()
+        || config.interface_layout_threshold().is_some()
+        || config.type_literal_layout_threshold().is_some()
+        || config.object_property_spacing_enabled()
+        || config.control_flow_statement_spacing() != StatementSpacingMode::Off
+        || config.import_spacing() != StatementSpacingMode::Off
+        || config.multiline_call_statement_spacing() != StatementSpacingMode::Off
+        || !config.single_line_call_statement_spacing().is_off()
+        || config.return_statement_spacing() != StatementSpacingMode::Off
+        || config.type_alias_spacing() != StatementSpacingMode::Off
+        || config.variable_declaration_spacing() != StatementSpacingMode::Off
+        || config.trailing_commas() != TrailingCommaMode::Off
 }
 
-fn script_rules_after_quotes_disabled(
-    config: &ResolvedConfig,
-    type_member_semicolons: TypeMemberSemicolonConfig,
-) -> bool {
-    config.bracket_spacing().curly == BracketSpacingMode::Off
-        && config.bracket_spacing().square == BracketSpacingMode::Off
-        && config.union_layout() == UnionLayoutMode::Off
-        && config.class_member_spacing() == ClassMemberSpacingMode::Off
-        && !config.comment_spacing_enabled()
-        && !config.import_layout_enabled()
-        && !config.export_layout_enabled()
-        && config.interface_layout_threshold().is_none()
-        && config.type_literal_layout_threshold().is_none()
-        && !config.object_property_spacing_enabled()
-        && config.control_flow_statement_spacing() == StatementSpacingMode::Off
-        && config.import_spacing() == StatementSpacingMode::Off
-        && config.multiline_call_statement_spacing() == StatementSpacingMode::Off
-        && config.single_line_call_statement_spacing().is_off()
-        && config.return_statement_spacing() == StatementSpacingMode::Off
-        && config.type_alias_spacing() == StatementSpacingMode::Off
-        && config.variable_declaration_spacing() == StatementSpacingMode::Off
-        && config.trailing_commas() == TrailingCommaMode::Off
-        && config.statement_semicolons() == SemicolonMode::Off
-        && config.class_member_semicolons() == SemicolonMode::Off
-        && type_member_semicolons.is_off()
+fn semicolons_enabled(config: &ResolvedConfig, type_members: TypeMemberSemicolonConfig) -> bool {
+    config.statement_semicolons() != SemicolonMode::Off
+        || config.class_member_semicolons() != SemicolonMode::Off
+        || !type_members.is_off()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,29 +464,122 @@ fn single_arrow_comma_rule(source_type: SourceType) -> SingleArrowCommaRule {
     }
 }
 
+fn input_allocator(len: usize) -> Allocator {
+    // Allow room for dense syntax in short scripts while staying below Oxc's
+    // usual first block. The arena can still grow.
+    if len <= 128 {
+        Allocator::with_capacity(len * 96 + 256)
+    } else {
+        Allocator::default()
+    }
+}
+
 fn parse<'a>(
     allocator: &'a Allocator,
     source: &'a str,
     source_type: SourceType,
 ) -> Result<oxc_parser::ParserReturn<'a>, FormatError> {
+    parse_script(allocator, source, source_type, false)
+}
+
+// Both token modes share the parser code in the CLI and the native module.
+fn parse_script<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+    source_type: SourceType,
+    collect_tokens: bool,
+) -> Result<oxc_parser::ParserReturn<'a>, FormatError> {
     let parsed = Parser::new(allocator, source, source_type)
         .with_options(parse_options())
+        .with_config(RuntimeParserConfig::new(collect_tokens))
         .parse();
     parse_result(parsed)
+}
+
+struct ParsedScript<'a> {
+    program: Program<'a>,
+    // Layout reads the spelling that matches the current spans. Keep the
+    // original source on the program for the final AST comparison.
+    mapped_text: Option<String>,
+    tokens: oxc_allocator::ArenaVec<'a, Token>,
+    is_flow_language: bool,
+    arena_bytes: usize,
+    lines: OnceCell<LineBreakIndex>,
+    directives: OnceCell<DirectiveLines>,
+}
+
+impl ParsedScript<'_> {
+    fn source(&self) -> &str {
+        self.mapped_text
+            .as_deref()
+            .unwrap_or(self.program.source_text)
+    }
+
+    fn lines(&self) -> &LineBreakIndex {
+        self.lines
+            .get_or_init(|| LineBreakIndex::new(self.source()))
+    }
+
+    fn ast_bytes(&self) -> usize {
+        self.arena_bytes
+            .saturating_sub(self.tokens.capacity() * size_of::<Token>())
+    }
+
+    fn quote_allocator(
+        &self,
+        input: &Allocator,
+        text: &str,
+        ast_bytes: usize,
+        needs_layout: bool,
+    ) -> Option<Allocator> {
+        if !needs_layout {
+            return Some(Allocator::default());
+        }
+        // Keep both parses in the input arena when there is enough spare
+        // space. Allow for alignment and unused space in earlier chunks.
+        let bytes = ast_bytes + (text.len() + 1) * size_of::<Token>();
+        (input.capacity() - self.arena_bytes < bytes + 4096)
+            .then(|| Allocator::with_capacity(bytes))
+    }
+
+    fn reparse_allocator(&self, source: &str) -> Allocator {
+        // The layout can shrink too. Oxc reserves one token per byte plus EOF.
+        let token_bytes = (source.len() + 1) * size_of::<Token>();
+        Allocator::with_capacity(self.ast_bytes() + token_bytes)
+    }
 }
 
 fn parse_tokens<'a>(
     allocator: &'a Allocator,
     source: &'a str,
     source_type: SourceType,
-) -> Result<oxc_parser::ParserReturn<'a>, FormatError> {
+) -> Result<ParsedScript<'a>, FormatError> {
+    parse_for_rewrite(allocator, source, source_type, true)
+}
+
+fn parse_for_rewrite<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+    source_type: SourceType,
+    collect_tokens: bool,
+) -> Result<ParsedScript<'a>, FormatError> {
     #[cfg(test)]
-    TOKEN_PARSER_RUNS.set(TOKEN_PARSER_RUNS.get() + 1);
-    let parsed = Parser::new(allocator, source, source_type)
-        .with_options(parse_options())
-        .with_config(TokensParserConfig)
-        .parse();
-    parse_result(parsed)
+    REWRITE_PARSER_RUNS.set(REWRITE_PARSER_RUNS.get() + 1);
+    #[cfg(test)]
+    if collect_tokens {
+        TOKEN_PARSER_RUNS.set(TOKEN_PARSER_RUNS.get() + 1);
+    }
+    let used = allocator.used_bytes();
+    let parsed = parse_script(allocator, source, source_type, collect_tokens)?;
+    Ok(ParsedScript {
+        program: parsed.program,
+        mapped_text: None,
+        tokens: parsed.tokens,
+        is_flow_language: parsed.is_flow_language,
+        arena_bytes: allocator.used_bytes() - used,
+        lines: OnceCell::new(),
+        directives: OnceCell::new(),
+    })
 }
 
 const fn parse_options() -> ParseOptions {
@@ -459,8 +614,9 @@ fn verify(
     input: &Program<'_>,
     output: &str,
     quote_style: QuoteStyle,
+    capacity: usize,
 ) -> Result<(), FormatError> {
-    let allocator = Allocator::default();
+    let allocator = Allocator::with_capacity(capacity);
     let parsed =
         parse(&allocator, output, source_type).map_err(|error| FormatError::Verification {
             message: format!("{}: output does not parse: {error}", file_name.display()),
@@ -561,7 +717,7 @@ fn mask_directives(source: &str, directives: &[DirectiveInfo<'_>]) -> Result<Str
         .map(|directive| Edit {
             start: directive.span.start,
             end: directive.span.end,
-            replacement: "'worsier-directive'".to_owned(),
+            replacement: "'worsier-directive'".into(),
         })
         .collect::<Vec<_>>();
     apply_edits(source, &edits)
@@ -571,73 +727,197 @@ fn mask_directives(source: &str, directives: &[DirectiveInfo<'_>]) -> Result<Str
 struct Edit {
     start: u32,
     end: u32,
-    replacement: String,
+    replacement: Cow<'static, str>,
 }
 
-fn semicolon_edits(
+impl Edit {
+    fn conflicts_with(&self, edits: &[Self]) -> bool {
+        let start = edits.partition_point(|edit| edit.end < self.start);
+        self.overlaps_from(&edits[start..])
+    }
+
+    fn overlaps_from(&self, edits: &[Self]) -> bool {
+        edits
+            .iter()
+            .take_while(|edit| edit.start <= self.end)
+            .any(|edit| self.overlaps(edit))
+    }
+
+    fn overlaps(&self, existing: &Self) -> bool {
+        // An insertion conflicts at the start of a replacement, but not just after it.
+        self.start == existing.start || (self.start < existing.end && existing.start < self.end)
+    }
+}
+
+fn apply_semicolons(
     source: &str,
-    program: &Program<'_>,
-    tokens: &[Token],
-    statements: SemicolonMode,
-    class_members: SemicolonMode,
+    parsed: &ParsedScript<'_>,
+    config: &ResolvedConfig,
     type_members: TypeMemberSemicolonConfig,
-) -> Vec<Edit> {
+    pass: LayoutPass<'_>,
+) -> Result<Option<String>, FormatError> {
+    let collector = collect_semicolons(source, parsed, config, type_members, SemicolonPass::Direct);
+    if collector.edits.is_empty() {
+        if let LayoutPass::Final { verify, .. } = pass {
+            verify(&parsed.program);
+        }
+        return Ok(None);
+    }
+    apply_semicolon_edits(source, collector.edits, pass)
+}
+
+fn apply_semicolon_edits(
+    source: &str,
+    spans: Vec<Span>,
+    pass: LayoutPass<'_>,
+) -> Result<Option<String>, FormatError> {
+    if let LayoutPass::Final { reflow, .. } = pass {
+        *reflow = spans.iter().any(|span| {
+            !span.is_empty() && source[..span.start as usize].ends_with(is_script_space)
+        });
+    }
+    apply_punctuation(source, spans, ";")
+}
+
+#[derive(Clone, Copy)]
+enum SemicolonPass<'s> {
+    Direct,
+    CollectRemovals(&'s [Edit]),
+    Reparse,
+}
+
+// The input AST tells us which terminators are optional. Check their new
+// positions against the rendered text, then verify the final output as usual.
+// Inserting guards and choosing a mode by the new type layout need a fresh AST.
+fn shifted_semicolons(
+    source: &str,
+    parsed: &ParsedScript<'_>,
+    config: &ResolvedConfig,
+    type_members: TypeMemberSemicolonConfig,
+    text: &str,
+    edits: &[Edit],
+    pass: &LayoutPass<'_>,
+) -> Option<Vec<Span>> {
+    if !config.verify_ast()
+        || config.statement_semicolons() == SemicolonMode::Always
+        || (matches!(pass, LayoutPass::Final { .. })
+            && memchr::memchr(b';', source.as_bytes()).is_none())
+    {
+        return None;
+    }
+    let collector = collect_semicolons(
+        source,
+        parsed,
+        config,
+        type_members,
+        SemicolonPass::CollectRemovals(edits),
+    );
+    if matches!(collector.pass, SemicolonPass::Reparse) {
+        return None;
+    }
+    shift_removals(text, edits, collector.edits)
+}
+
+fn shift_removals(text: &str, mut edits: &[Edit], mut spans: Vec<Span>) -> Option<Vec<Span>> {
+    let mut previous = 0;
+    let mut offset = 0;
+    spans.sort_unstable_by_key(|s| s.end);
+    let mut count = 0;
+    for i in 0..spans.len() {
+        let span = spans[i];
+        while let Some((edit, rest)) = edits.split_first()
+            && edit.start < span.end
+        {
+            offset += (edit.start - previous) as usize + edit.replacement.len();
+            previous = edit.end;
+            edits = rest;
+        }
+        let end = offset + span.end.checked_sub(previous)? as usize;
+        let start = end.checked_sub(1)?;
+        if text.as_bytes().get(start) != Some(&b';') {
+            return None;
+        }
+        let gap = &text[end..];
+        let tail = gap.trim_start_matches(is_script_space);
+        if matches!(tail.as_bytes().first(), None | Some(b'}'))
+            || contains_line_break(&gap[..gap.len() - tail.len()])
+            || tail.starts_with("//")
+                && tail
+                    .chars()
+                    .find(|ch| matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
+                    .is_none_or(|ch| matches!(ch, '\r' | '\n'))
+        {
+            spans[count] = Span::new(u32::try_from(start).ok()?, u32::try_from(end).ok()?);
+            count += 1;
+        } else if matches!(tail.as_bytes().first(), Some(b'/' | b'<' | b'-')) {
+            // Comment offsets can move too. Fall back if a comment could
+            // change the decision at this particular terminator.
+            return None;
+        }
+    }
+    spans.truncate(count);
+    Some(spans)
+}
+
+fn collect_semicolons<'s>(
+    source: &'s str,
+    parsed: &'s ParsedScript<'_>,
+    config: &ResolvedConfig,
+    type_members: TypeMemberSemicolonConfig,
+    pass: SemicolonPass<'s>,
+) -> SemicolonCollector<'s> {
+    let program = &parsed.program;
     let mut collector = SemicolonCollector {
         source,
-        tokens,
-        statements,
-        class_members,
+        pass,
+        comments: &program.comments,
+        statements: config.statement_semicolons(),
+        class_members: config.class_member_semicolons(),
         type_members,
-        type_member_line_breaks: None,
+        type_member_line_breaks: &parsed.lines,
         current_type_member_mode: None,
         class_index_signatures: HashSet::new(),
         preserved_semicolons: HashSet::new(),
         edits: Vec::new(),
     };
     collector.visit_program(program);
-    collector.edits.sort_by_key(|edit| (edit.start, edit.end));
-    collector.edits
+    collector
 }
 
 struct SemicolonCollector<'s> {
     source: &'s str,
-    tokens: &'s [Token],
+    pass: SemicolonPass<'s>,
+    comments: &'s [Comment],
     statements: SemicolonMode,
     class_members: SemicolonMode,
     type_members: TypeMemberSemicolonConfig,
-    type_member_line_breaks: Option<LineBreakIndex>,
+    type_member_line_breaks: &'s OnceCell<LineBreakIndex>,
     current_type_member_mode: Option<SemicolonMode>,
     class_index_signatures: HashSet<u32>,
     preserved_semicolons: HashSet<u32>,
-    edits: Vec<Edit>,
+    edits: Vec<Span>,
 }
 
 impl SemicolonCollector<'_> {
     fn record(&mut self, span: Span, mode: SemicolonMode) {
-        if mode == SemicolonMode::Off {
+        if mode == SemicolonMode::Off || span.is_empty() {
             return;
         }
-        let Some(last) = tokens_in_span(self.tokens, span).last() else {
-            return;
-        };
-        match (mode, last.kind()) {
-            (SemicolonMode::Always, Kind::Semicolon | Kind::Comma) => {}
-            (SemicolonMode::Always, _) => self.edits.push(Edit {
-                start: span.end,
-                end: span.end,
-                replacement: ";".to_owned(),
-            }),
-            (SemicolonMode::AsNeeded, Kind::Semicolon)
-                if !self.preserved_semicolons.contains(&last.start())
-                    && can_remove_trailing_semicolon(self.source, self.tokens, last.span()) =>
-            {
-                self.edits.push(Edit {
-                    start: last.start(),
-                    end: last.end(),
-                    replacement: String::new(),
-                });
+        let bytes = self.source.as_bytes();
+        let end = span.end as usize;
+        if mode == SemicolonMode::AsNeeded {
+            if bytes[end - 1] != b';' || self.preserved_semicolons.contains(&(span.end - 1)) {
+                return;
             }
-            (SemicolonMode::AsNeeded | SemicolonMode::Off, _) => {}
+            if !matches!(self.pass, SemicolonPass::Direct)
+                || can_remove_trailing_semicolon(self.source, self.comments, end)
+            {
+                self.edits.push(Span::new(span.end - 1, span.end));
+            }
+        } else if !matches!(self.pass, SemicolonPass::Direct) {
+            self.pass = SemicolonPass::Reparse;
+        } else if !matches!(bytes[end - 1], b';' | b',') {
+            self.edits.push(Span::empty(span.end));
         }
     }
 
@@ -645,30 +925,21 @@ impl SemicolonCollector<'_> {
         if mode == SemicolonMode::Off {
             return;
         }
-        let tokens = tokens_in_span(self.tokens, span);
-        let Some(close_index) = tokens
-            .iter()
-            .rposition(|token| token.kind() == Kind::RCurly)
-        else {
-            return;
-        };
-        let Some(last) = close_index
-            .checked_sub(1)
-            .and_then(|index| tokens.get(index))
-        else {
-            return;
-        };
-        self.record(Span::new(span.start, last.end()), mode);
+        let end = syntax_end_before(self.source, self.comments, span.end - 1);
+        self.record(Span::new(span.start, end), mode);
     }
 
     fn type_member_mode(&mut self, span: Span) -> SemicolonMode {
         if self.type_members.single_line == self.type_members.multiline {
             return self.type_members.single_line;
         }
-        let source = self.source;
+        if !matches!(self.pass, SemicolonPass::Direct) {
+            self.pass = SemicolonPass::Reparse;
+            return SemicolonMode::Off;
+        }
         let line_breaks = self
             .type_member_line_breaks
-            .get_or_insert_with(|| LineBreakIndex::new(source));
+            .get_or_init(|| LineBreakIndex::new(self.source));
         if line_breaks.contains(span) {
             self.type_members.multiline
         } else {
@@ -686,18 +957,31 @@ impl SemicolonCollector<'_> {
             return;
         }
         for (index, statement) in body.iter().enumerate() {
-            if !statement_starts_hazardously(statement, self.tokens) {
+            let empty = matches!(statement, Statement::EmptyStatement(_));
+            if !empty && !statement_starts_hazardously(self.source, statement) {
                 continue;
             }
-            let previous = index
-                .checked_sub(1)
-                .and_then(|index| body.get(index))
+            let previous = index.checked_sub(1).and_then(|index| body.get(index));
+            // An empty statement has no removable terminator or nested statement to protect.
+            if matches!(previous, Some(Statement::EmptyStatement(_))) {
+                continue;
+            }
+            let previous = previous
                 .map(|statement| (statement.span(), statement_semicolon_eligible(statement)))
                 .or_else(|| directives.last().map(|directive| (directive.span, true)));
             let Some((previous_span, previous_is_candidate)) = previous else {
                 continue;
             };
-            self.append_guard(previous_span, previous_is_candidate, statement.span().start);
+            // An empty statement needs its own semicolon. If the preceding
+            // terminator goes away, the parser can consume the empty one instead.
+            self.append_guard(
+                previous_span,
+                previous_is_candidate && !empty,
+                statement.span().start,
+            );
+            if matches!(self.pass, SemicolonPass::Reparse) {
+                return;
+            }
         }
     }
 
@@ -710,9 +994,7 @@ impl SemicolonCollector<'_> {
                 unreachable!("windows(2) always contains two class elements")
             };
             let current_span = current.span();
-            if first_token_in_span(self.tokens, current_span)
-                .is_none_or(|token| !matches!(token.kind(), Kind::LBrack | Kind::Star))
-            {
+            if !class_member_starts_hazardously(self.source, current_span) {
                 continue;
             }
             self.append_guard(
@@ -720,6 +1002,9 @@ impl SemicolonCollector<'_> {
                 class_element_semicolon_eligible(previous),
                 current_span.start,
             );
+            if matches!(self.pass, SemicolonPass::Reparse) {
+                return;
+            }
         }
     }
 
@@ -729,32 +1014,42 @@ impl SemicolonCollector<'_> {
         previous_is_candidate: bool,
         current_start: u32,
     ) {
-        let boundary = Span::new(previous_span.end, current_start);
-        if tokens_in_span(self.tokens, boundary)
-            .iter()
-            .any(|token| token.kind() == Kind::Semicolon)
+        let end = previous_span.end as usize;
+        if previous_span.is_empty() {
+            return;
+        }
+        let gap = &self.source[end..current_start as usize];
+        if gap.contains(';')
+            && next_syntax(self.source, self.comments, end) < current_start as usize
         {
             return;
         }
-        let Some(last) = tokens_in_span(self.tokens, previous_span).last() else {
-            return;
-        };
+        let has_semicolon = self.source.as_bytes()[end - 1] == b';';
         if !previous_is_candidate {
-            if last.kind() == Kind::Semicolon {
-                self.preserved_semicolons.insert(last.start());
+            if has_semicolon {
+                self.preserved_semicolons.insert(previous_span.end - 1);
             }
             return;
         }
-        if last.kind() == Kind::Semicolon
-            && !can_remove_trailing_semicolon(self.source, self.tokens, last.span())
-        {
+        if has_semicolon && !contains_line_break(gap) {
+            // A guard stays attached if the edits leave its semicolon, gap
+            // and the start of the next statement or field untouched.
+            if let SemicolonPass::CollectRemovals(edits) = self.pass {
+                let next = edits.partition_point(|edit| edit.end < previous_span.end);
+                if edits
+                    .get(next)
+                    .is_some_and(|edit| edit.start <= current_start)
+                {
+                    self.pass = SemicolonPass::Reparse;
+                }
+            }
             return;
         }
-        self.edits.push(Edit {
-            start: current_start,
-            end: current_start,
-            replacement: ";".to_owned(),
-        });
+        if !matches!(self.pass, SemicolonPass::Direct) {
+            self.pass = SemicolonPass::Reparse;
+            return;
+        }
+        self.edits.push(Span::empty(current_start));
     }
 }
 
@@ -795,6 +1090,9 @@ impl<'a> Visit<'a> for SemicolonCollector<'_> {
     }
 
     fn visit_statement(&mut self, statement: &Statement<'a>) {
+        if matches!(self.pass, SemicolonPass::Reparse) {
+            return;
+        }
         if statement_semicolon_eligible(statement) {
             self.record(statement.span(), self.statements);
         }
@@ -889,6 +1187,23 @@ impl<'a> Visit<'a> for SemicolonCollector<'_> {
     }
 }
 
+fn is_script_space(ch: char) -> bool {
+    ch.is_whitespace() || ch == '\u{feff}'
+}
+
+fn syntax_end_before(source: &str, comments: &[Comment], end: u32) -> u32 {
+    let count = comments.partition_point(|comment| comment.span.end <= end);
+    let mut prefix = source[..end as usize].trim_end_matches(is_script_space);
+    for comment in comments[..count].iter().rev() {
+        // Trimming can stop inside a line comment that ends in whitespace.
+        if (comment.span.end as usize) < prefix.len() {
+            break;
+        }
+        prefix = source[..comment.span.start as usize].trim_end_matches(is_script_space);
+    }
+    u32::try_from(prefix.len()).unwrap()
+}
+
 fn statement_semicolon_eligible(statement: &Statement<'_>) -> bool {
     match statement {
         Statement::VariableDeclaration(_)
@@ -927,74 +1242,115 @@ fn class_element_semicolon_eligible(element: &ClassElement<'_>) -> bool {
     }
 }
 
-fn statement_starts_hazardously(statement: &Statement<'_>, tokens: &[Token]) -> bool {
-    matches!(statement, Statement::ExpressionStatement(_))
-        && first_token_in_span(tokens, statement.span()).is_some_and(|token| {
-            matches!(
-                token.kind(),
-                Kind::LParen
-                    | Kind::LBrack
-                    | Kind::Plus
-                    | Kind::Minus
-                    | Kind::RegExp
-                    | Kind::NoSubstitutionTemplate
-                    | Kind::TemplateHead
-                    | Kind::LAngle
-            )
-        })
-}
-
-fn first_token_in_span(tokens: &[Token], span: Span) -> Option<&Token> {
-    tokens_in_span(tokens, span).first()
-}
-
-fn can_remove_trailing_semicolon(source: &str, tokens: &[Token], semicolon: Span) -> bool {
-    let next_index = tokens.partition_point(|token| token.start() < semicolon.end);
-    let Some(next) = tokens.get(next_index) else {
-        return true;
+fn statement_starts_hazardously(source: &str, statement: &Statement<'_>) -> bool {
+    let Statement::ExpressionStatement(expression) = statement else {
+        return false;
     };
-    matches!(next.kind(), Kind::RCurly | Kind::Eof)
-        || source
-            .get(semicolon.end as usize..next.start() as usize)
-            .is_some_and(contains_line_break)
+    // Oxc starts the statement at its first token. A prefix update is a
+    // separate token from a unary sign and needs no ASI guard. A V8
+    // intrinsic starts with %, which can also continue a remainder expression.
+    hazardous_prefix(&source.as_bytes()[expression.span.start as usize..])
+}
+
+fn hazardous_prefix(bytes: &[u8]) -> bool {
+    match bytes {
+        [b'+', b'+', ..] | [b'-', b'-', ..] => false,
+        [b'(' | b'[' | b'+' | b'-' | b'/' | b'`' | b'<' | b'%', ..] => true,
+        _ => false,
+    }
+}
+
+fn class_member_starts_hazardously(source: &str, span: Span) -> bool {
+    matches!(
+        source.as_bytes().get(span.start as usize),
+        Some(b'[' | b'*')
+    )
+}
+
+fn can_remove_trailing_semicolon(source: &str, comments: &[Comment], end: usize) -> bool {
+    if matches!(
+        source.as_bytes().get(end),
+        None | Some(b'\n' | b'\r' | b'}')
+    ) {
+        return true;
+    }
+    let next = next_syntax(source, comments, end);
+    matches!(source.as_bytes().get(next), None | Some(b'}'))
+        || contains_line_break(&source[end..next])
+}
+
+fn next_syntax(source: &str, comments: &[Comment], mut offset: usize) -> usize {
+    loop {
+        let tail = source[offset..].trim_start_matches(is_script_space);
+        offset = source.len() - tail.len();
+        // The parser also recognises HTML comments in scripts.
+        if !matches!(tail.as_bytes().first(), Some(b'/' | b'<' | b'-')) {
+            return offset;
+        }
+        let Ok(index) = comments.binary_search_by_key(&offset, |c| c.span.start as usize) else {
+            return offset;
+        };
+        offset = comments[index].span.end as usize;
+    }
 }
 
 fn trailing_comma_edits(
-    source: &str,
-    program: &Program<'_>,
-    tokens: &[Token],
+    parsed: &ParsedScript<'_>,
     mode: TrailingCommaMode,
     single_arrow_comma: SingleArrowCommaRule,
     skip_static_imports: bool,
-) -> Vec<Edit> {
-    let line_breaks = (mode == TrailingCommaMode::Always).then(|| LineBreakIndex::new(source));
+) -> Vec<Span> {
+    let program = &parsed.program;
+    let tokens = &parsed.tokens;
+    let line_breaks = (mode == TrailingCommaMode::Always).then(|| parsed.lines());
     let mut collector = TrailingCommaCollector {
+        source: parsed.source(),
+        comments: &program.comments,
         tokens,
         mode,
         single_arrow_comma,
         skip_static_imports,
         required_type_parameters: None,
         line_breaks,
-        parentheses: ParenthesisIndex::new(tokens),
         edits: Vec::new(),
     };
     collector.visit_program(program);
-    collector.edits.sort_by_key(|edit| (edit.start, edit.end));
     collector.edits
 }
 
 struct TrailingCommaCollector<'s> {
+    source: &'s str,
+    comments: &'s [Comment],
     tokens: &'s [Token],
     mode: TrailingCommaMode,
     single_arrow_comma: SingleArrowCommaRule,
     skip_static_imports: bool,
     required_type_parameters: Option<Span>,
-    line_breaks: Option<LineBreakIndex>,
-    parentheses: ParenthesisIndex,
-    edits: Vec<Edit>,
+    line_breaks: Option<&'s LineBreakIndex>,
+    edits: Vec<Span>,
 }
 
 impl TrailingCommaCollector<'_> {
+    fn remove_trailing_comma(&mut self, span: Span, close_kind: Kind) {
+        let bytes = self.source.as_bytes();
+        if !matches!(
+            (
+                bytes[span.start as usize..span.end as usize].last(),
+                close_kind
+            ),
+            (Some(b')'), Kind::RParen)
+                | (Some(b']'), Kind::RBrack)
+                | (Some(b'}'), Kind::RCurly)
+                | (Some(b'>'), Kind::RAngle)
+        ) {
+            return;
+        }
+        let end = syntax_end_before(self.source, self.comments, span.end - 1);
+        if end > span.start && bytes[end as usize - 1] == b',' {
+            self.edits.push(Span::new(end - 1, end));
+        }
+    }
+
     fn record_exact_list(
         &mut self,
         span: Span,
@@ -1003,10 +1359,24 @@ impl TrailingCommaCollector<'_> {
         can_add: bool,
         required: bool,
     ) {
-        let Some((open, close)) = exact_delimiters(self.tokens, span, open_kind, close_kind) else {
+        if self.mode == TrailingCommaMode::Never && !required {
+            self.remove_trailing_comma(span, close_kind);
+            return;
+        }
+        let [open, inside @ .., close] = tokens_in_span(self.tokens, span) else {
             return;
         };
-        self.record_list(open, close, can_add, required);
+        if open.kind() == open_kind
+            && close.kind() == close_kind
+            && let Some(list) = list_contents(inside)
+        {
+            self.record_tokens(
+                Span::new(open.start(), close.end()),
+                &list,
+                can_add,
+                required,
+            );
+        }
     }
 
     fn record_surrounded_list(
@@ -1031,45 +1401,68 @@ impl TrailingCommaCollector<'_> {
         self.record_list(open, close, can_add, false);
     }
 
-    fn record_parenthesized_list(&mut self, span: Span, item_count: usize) {
-        let Some((open, close)) = self.parentheses.final_delimiters(self.tokens, span) else {
+    fn record_parenthesized_list(
+        &mut self,
+        span: Span,
+        item_count: usize,
+        callee: &Expression<'_>,
+        type_arguments: Option<Span>,
+    ) {
+        if self.mode == TrailingCommaMode::Never {
+            self.remove_trailing_comma(span, Kind::RParen);
+            return;
+        }
+        // The call's opening parenthesis follows the callee and any type
+        // arguments. Oxc omits grouping parentheses, so skip closing wrappers.
+        let start = type_arguments.map_or_else(|| callee.span().end, |span| span.end);
+        let tokens = tokens_in_span(self.tokens, Span::new(start, span.end));
+        #[cfg(test)]
+        PARENTHESIS_LOOKUPS.set(PARENTHESIS_LOOKUPS.get() + 1);
+        let Some(index) = tokens.iter().position(|token| {
+            #[cfg(test)]
+            PARENTHESIS_PREFIX_SCANS.set(PARENTHESIS_PREFIX_SCANS.get() + 1);
+            token.kind() == Kind::LParen
+        }) else {
             return;
         };
-        let can_add = item_count > 1
-            || self.line_breaks.as_ref().is_some_and(|line_breaks| {
-                let Some(list) = list_tokens(self.tokens, open, close) else {
-                    return false;
-                };
-                let tail_start = list.trailing_comma.map_or(list.last.end, |comma| comma.end);
-                line_breaks.contains(Span::new(open.end, list.first.start))
-                    || line_breaks.contains(Span::new(tail_start, close.start))
-            });
-        self.record_list(open, close, can_add, false);
+        let [open, inside @ .., close] = &tokens[index..] else {
+            return;
+        };
+        if close.kind() != Kind::RParen {
+            return;
+        }
+        let Some(list) = list_contents(inside) else {
+            return;
+        };
+        let (open, close) = (open.span(), close.span());
+        let multiline = self.line_breaks.is_some_and(|lines| {
+            if item_count > 1 {
+                return lines.contains(Span::new(open.start, close.end));
+            }
+            // Line breaks inside one attached argument do not count.
+            let tail_start = list.trailing_comma.map_or(list.last.end, |comma| comma.end);
+            lines.contains(Span::new(open.end, list.first.start))
+                || lines.contains(Span::new(tail_start, close.start))
+        });
+        self.record_comma(&list, multiline);
     }
 
     fn record_list(&mut self, open: Span, close: Span, can_add: bool, required: bool) {
         let Some(list) = list_tokens(self.tokens, open, close) else {
             return;
         };
-        let multiline = can_add
-            && self
-                .line_breaks
-                .as_ref()
-                .is_some_and(|line_breaks| line_breaks.contains(Span::new(open.start, close.end)));
-        let should_have_comma =
-            required || (can_add && self.mode == TrailingCommaMode::Always && multiline);
+        self.record_tokens(Span::new(open.start, close.end), &list, can_add, required);
+    }
 
+    fn record_tokens(&mut self, span: Span, list: &ListTokens, can_add: bool, required: bool) {
+        let multiline = can_add && self.line_breaks.is_some_and(|lines| lines.contains(span));
+        self.record_comma(list, required || multiline);
+    }
+
+    fn record_comma(&mut self, list: &ListTokens, should_have_comma: bool) {
         match (list.trailing_comma, should_have_comma) {
-            (None, true) => self.edits.push(Edit {
-                start: list.last.end,
-                end: list.last.end,
-                replacement: ",".to_owned(),
-            }),
-            (Some(comma), false) => self.edits.push(Edit {
-                start: comma.start,
-                end: comma.end,
-                replacement: String::new(),
-            }),
+            (None, true) => self.edits.push(Span::empty(list.last.end)),
+            (Some(comma), false) => self.edits.push(comma),
             _ => {}
         }
     }
@@ -1129,29 +1522,36 @@ impl<'a> Visit<'a> for TrailingCommaCollector<'_> {
     }
 
     fn visit_formal_parameters(&mut self, parameters: &FormalParameters<'a>) {
-        if parameters.rest.is_some() {
-            self.record_exact_list(parameters.span, Kind::LParen, Kind::RParen, false, false);
-        } else if !parameters.items.is_empty() {
-            self.record_exact_list(parameters.span, Kind::LParen, Kind::RParen, true, false);
-        } else if let Some((open, close)) =
-            exact_delimiters(self.tokens, parameters.span, Kind::LParen, Kind::RParen)
-            && list_tokens(self.tokens, open, close).is_some()
-        {
-            self.record_list(open, close, true, false);
-        }
+        self.record_exact_list(
+            parameters.span,
+            Kind::LParen,
+            Kind::RParen,
+            parameters.rest.is_none(),
+            false,
+        );
         walk_formal_parameters(self, parameters);
     }
 
     fn visit_call_expression(&mut self, expression: &CallExpression<'a>) {
         if !expression.arguments.is_empty() {
-            self.record_parenthesized_list(expression.span, expression.arguments.len());
+            self.record_parenthesized_list(
+                expression.span,
+                expression.arguments.len(),
+                &expression.callee,
+                expression.type_arguments.as_ref().map(|args| args.span),
+            );
         }
         walk_call_expression(self, expression);
     }
 
     fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
         if !expression.arguments.is_empty() {
-            self.record_parenthesized_list(expression.span, expression.arguments.len());
+            self.record_parenthesized_list(
+                expression.span,
+                expression.arguments.len(),
+                &expression.callee,
+                expression.type_arguments.as_ref().map(|args| args.span),
+            );
         }
         walk_new_expression(self, expression);
     }
@@ -1303,18 +1703,22 @@ impl LineBreakIndex {
     fn new(source: &str) -> Self {
         #[cfg(test)]
         LINE_BREAK_INDEX_BUILDS.set(LINE_BREAK_INDEX_BUILDS.get() + 1);
-        let offsets = source
-            .bytes()
-            .enumerate()
-            .filter(|(_, byte)| matches!(byte, b'\n' | b'\r'))
-            .map(|(index, _)| u32::try_from(index).unwrap())
-            .collect();
+        let bytes = source.as_bytes();
+        let count =
+            memchr::memchr_iter(b'\n', bytes).count() + memchr::memchr_iter(b'\r', bytes).count();
+        let mut offsets = Vec::with_capacity(count);
+        offsets.extend(
+            memchr::memchr2_iter(b'\n', b'\r', bytes).map(|index| u32::try_from(index).unwrap()),
+        );
         Self { offsets }
     }
 
     fn contains(&self, span: Span) -> bool {
         #[cfg(test)]
         LINE_BREAK_QUERIES.set(LINE_BREAK_QUERIES.get() + 1);
+        if span.start == span.end {
+            return false;
+        }
         let index = self.offsets.partition_point(|offset| *offset < span.start);
         self.offsets
             .get(index)
@@ -1322,15 +1726,20 @@ impl LineBreakIndex {
     }
 
     fn line_start(&self, offset: u32) -> u32 {
+        self.line_bounds(offset).0
+    }
+
+    fn line_bounds(&self, offset: u32) -> (u32, Option<u32>) {
         #[cfg(test)]
         LINE_START_INDEX_QUERIES.set(LINE_START_INDEX_QUERIES.get() + 1);
         let index = self
             .offsets
             .partition_point(|line_break| *line_break < offset);
-        index
+        let start = index
             .checked_sub(1)
             .and_then(|index| self.offsets.get(index))
-            .map_or(0, |line_break| line_break.saturating_add(1))
+            .map_or(0, |line_break| line_break.saturating_add(1));
+        (start, self.offsets.get(index).copied())
     }
 }
 
@@ -1346,42 +1755,6 @@ fn list_is_multiline(source: &str, span: Span, line_breaks: Option<&LineBreakInd
     }
 }
 
-struct ParenthesisIndex {
-    open_by_close: HashMap<u32, Span>,
-}
-
-impl ParenthesisIndex {
-    fn new(tokens: &[Token]) -> Self {
-        #[cfg(test)]
-        PARENTHESIS_INDEX_BUILDS.set(PARENTHESIS_INDEX_BUILDS.get() + 1);
-        let mut stack = Vec::new();
-        let mut open_by_close = HashMap::new();
-        for token in tokens {
-            match token.kind() {
-                Kind::LParen => stack.push(token.span()),
-                Kind::RParen => {
-                    if let Some(open) = stack.pop() {
-                        open_by_close.insert(token.start(), open);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Self { open_by_close }
-    }
-
-    fn final_delimiters(&self, tokens: &[Token], span: Span) -> Option<(Span, Span)> {
-        #[cfg(test)]
-        PARENTHESIS_LOOKUPS.set(PARENTHESIS_LOOKUPS.get() + 1);
-        let close = tokens_in_span(tokens, span)
-            .last()
-            .filter(|token| token.kind() == Kind::RParen)?
-            .span();
-        let open = *self.open_by_close.get(&close.start)?;
-        Some((open, close))
-    }
-}
-
 struct ListTokens {
     first: Span,
     last: Span,
@@ -1389,7 +1762,10 @@ struct ListTokens {
 }
 
 fn list_tokens(tokens: &[Token], open: Span, close: Span) -> Option<ListTokens> {
-    let tokens = tokens_in_span(tokens, Span::new(open.end, close.start));
+    list_contents(tokens_in_span(tokens, Span::new(open.end, close.start)))
+}
+
+fn list_contents(tokens: &[Token]) -> Option<ListTokens> {
     let first = tokens.first()?.span();
     let trailing_comma = tokens
         .last()
@@ -1405,18 +1781,6 @@ fn list_tokens(tokens: &[Token], open: Span, close: Span) -> Option<ListTokens> 
         last,
         trailing_comma,
     })
-}
-
-fn exact_delimiters(
-    tokens: &[Token],
-    span: Span,
-    open_kind: Kind,
-    close_kind: Kind,
-) -> Option<(Span, Span)> {
-    let tokens = tokens_in_span(tokens, span);
-    let open = tokens.first().filter(|token| token.kind() == open_kind)?;
-    let close = tokens.last().filter(|token| token.kind() == close_kind)?;
-    Some((open.span(), close.span()))
 }
 
 fn surrounding_delimiters(
@@ -1450,6 +1814,16 @@ fn tuple_element_is_rest(element: &TSTupleElement<'_>) -> bool {
 struct StatementShape {
     span: Span,
     target: StatementTarget,
+    unfolded: bool,
+    end: StatementEnd,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatementEnd {
+    Syntax,
+    BeforeGuard,
+    MovableGuard,
+    DetachedTerminator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1576,17 +1950,19 @@ impl ListContainer {
 
 #[derive(Debug)]
 struct StatementList {
+    queued: ExpansionCauses,
     items: Vec<StatementShape>,
     container: ListContainer,
     layout_parent: Option<ExpandedLayout>,
     parent_item: Option<ParentItem>,
     original_multiline: bool,
+    protected: bool,
     expanded: bool,
-    unfolded_items: HashSet<usize>,
 }
 
 #[derive(Debug)]
 struct SwitchLayout {
+    queued: ExpansionCauses,
     span: Span,
     open: Span,
     close: Span,
@@ -1599,6 +1975,7 @@ struct SwitchLayout {
 
 #[derive(Debug)]
 struct TypeBodyLayout {
+    queued: ExpansionCauses,
     preserve_indent: bool,
     expanded: bool,
     open: Span,
@@ -1617,6 +1994,7 @@ struct ObjectItemLayout {
 
 #[derive(Debug)]
 struct ObjectLayout {
+    queued: ExpansionCauses,
     open: Span,
     close: Span,
     items: Vec<ObjectItemLayout>,
@@ -1628,21 +2006,19 @@ struct ObjectLayout {
 
 fn rewrite_edits(
     source: &str,
-    program: &Program<'_>,
-    tokens: &[Token],
+    parsed: &ParsedScript<'_>,
     line_width: u32,
     newline: &str,
     rules: RewriteRules,
 ) -> Result<Vec<Edit>, FormatError> {
-    let declarations = module_declarations(program, tokens, rules);
-    let module_line_breaks = (!declarations.is_empty()).then(|| LineBreakIndex::new(source));
+    let program = &parsed.program;
+    let tokens = &parsed.tokens;
+    let declarations = module_declarations(parsed, rules);
     let initial_module_layout = FinalModuleLayout::default();
     let mut module_rewrites = format_module_edits(
         source,
-        program,
-        tokens,
+        parsed,
         &declarations,
-        module_line_breaks.as_ref(),
         line_width,
         newline,
         rules,
@@ -1650,33 +2026,30 @@ fn rewrite_edits(
     )?;
     let mut layout_edits = collect_layout_edits(
         source,
-        program,
-        tokens,
+        parsed,
         newline,
         rules,
         &module_rewrites.formatted_declarations,
     )?;
     let final_module_layout = FinalModuleLayout {
-        line_break_after: if rules.statement_semicolons == SemicolonMode::AsNeeded {
+        line_break_after: if module_rewrites.deferred_semicolon_ends.is_empty() {
+            HashSet::new()
+        } else {
             layout_edits
                 .iter()
                 .filter(|edit| contains_line_break(&edit.replacement))
                 .map(|edit| edit.start)
                 .collect()
-        } else {
-            HashSet::new()
         },
         base_indents: layout_module_base_indents(&layout_edits, &module_rewrites),
     };
-    let module_indent_changed = module_line_breaks.as_ref().is_some_and(|line_breaks| {
-        final_module_layout
-            .base_indents
-            .iter()
-            .any(|(start, indent)| {
-                line_indent_if_standalone_indexed(source, line_breaks, *start).unwrap_or_default()
-                    != *indent
-            })
-    });
+    let module_indent_changed = final_module_layout
+        .base_indents
+        .iter()
+        .any(|(start, indent)| {
+            line_indent_if_standalone_indexed(source, parsed.lines(), *start).unwrap_or_default()
+                != *indent
+        });
     let module_semicolon_changed = module_rewrites
         .deferred_semicolon_ends
         .iter()
@@ -1688,10 +2061,8 @@ fn rewrite_edits(
     if module_indent_changed || module_semicolon_changed {
         module_rewrites = format_module_edits(
             source,
-            program,
-            tokens,
+            parsed,
             &declarations,
-            module_line_breaks.as_ref(),
             line_width,
             newline,
             rules,
@@ -1699,18 +2070,21 @@ fn rewrite_edits(
         )?;
         layout_edits = collect_layout_edits(
             source,
-            program,
-            tokens,
+            parsed,
             newline,
             rules,
             &module_rewrites.formatted_declarations,
         )?;
     }
 
-    let mut edits = module_rewrites.edits;
-    edits.extend(layout_edits);
-    append_never_comma_edits(source, program, tokens, rules, &mut edits);
+    let mut edits = if module_rewrites.edits.is_empty() {
+        layout_edits
+    } else {
+        module_rewrites.edits.extend(layout_edits);
+        module_rewrites.edits
+    };
     edits.sort_by_key(|edit| (edit.start, edit.end));
+    append_never_comma_edits(parsed, rules, &mut edits);
     rules
         .comment_spacing
         .append_uncovered(source, newline, &mut edits)?;
@@ -1722,7 +2096,6 @@ fn rewrite_edits(
         rules.import_layout,
         &mut edits,
     )?;
-    edits.sort_by_key(|edit| (edit.start, edit.end));
     Ok(edits)
 }
 
@@ -1730,7 +2103,7 @@ fn rewrite_edits(
 struct ModuleRewrites {
     edits: Vec<Edit>,
     formatted_declarations: HashMap<u32, bool>,
-    deferred_semicolon_ends: HashSet<u32>,
+    deferred_semicolon_ends: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -1761,43 +2134,27 @@ fn layout_module_base_indents(
         .collect()
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "module layout shares declarations and one source line index across both passes"
-)]
 fn format_module_edits(
     source: &str,
-    program: &Program<'_>,
-    tokens: &[Token],
+    parsed: &ParsedScript<'_>,
     declarations: &[ModuleDeclaration],
-    line_breaks: Option<&LineBreakIndex>,
     line_width: u32,
     newline: &str,
     rules: RewriteRules,
     final_layout: &FinalModuleLayout,
 ) -> Result<ModuleRewrites, FormatError> {
-    let mut rewrites = ModuleRewrites::default();
-    let Some(line_breaks) = line_breaks else {
-        return Ok(rewrites);
+    if declarations.is_empty() {
+        return Ok(ModuleRewrites::default());
+    }
+    let line_breaks = parsed.lines();
+    let mut rewrites = ModuleRewrites {
+        formatted_declarations: HashMap::with_capacity(declarations.len()),
+        ..ModuleRewrites::default()
     };
 
-    let mut directive_lines = typescript_directive_target_lines(source, &program.comments)?;
-    let directive_ends = program
-        .comments
-        .iter()
-        .filter_map(|comment| {
-            source_slice(source, comment.span)
-                .is_ok_and(is_line_scoped_typescript_directive)
-                .then_some(comment.span.end)
-        })
-        .collect::<Vec<_>>();
-    // Also protect a directive's own line: expanding a same-line export could
-    // otherwise move previously unprotected tokens onto its new target line.
-    directive_lines.extend(
-        directive_ends
-            .iter()
-            .map(|end| line_breaks.line_start(*end)),
-    );
+    let program = &parsed.program;
+    let tokens = &parsed.tokens;
+    let directive_lines = &parsed.directives()?.protected;
 
     for declaration in declarations {
         let span = statement_syntax_span(source, tokens, declaration.span);
@@ -1806,9 +2163,11 @@ fn format_module_edits(
         // Keep that export's layout rather than moving tokens out of the directive's scope.
         if declaration.is_export
             && !directive_lines.is_empty()
-            && declaration_tokens
-                .iter()
-                .any(|token| directive_lines.contains(&line_breaks.line_start(token.start())))
+            && declaration_tokens.iter().any(|token| {
+                directive_lines
+                    .binary_search(&line_breaks.line_start(token.start()))
+                    .is_ok()
+            })
         {
             continue;
         }
@@ -1821,7 +2180,7 @@ fn format_module_edits(
             SemicolonMode::Off => original_semicolon,
             SemicolonMode::Always => true,
             SemicolonMode::AsNeeded => trailing_semicolon.is_some_and(|token| {
-                !can_remove_trailing_semicolon(source, tokens, token.span())
+                !can_remove_trailing_semicolon(source, &program.comments, token.end() as usize)
                     && !final_layout.line_break_after.contains(&token.end())
             }),
         };
@@ -1834,7 +2193,7 @@ fn format_module_edits(
             && final_semicolon
             && let Some(semicolon) = trailing_semicolon
         {
-            rewrites.deferred_semicolon_ends.insert(semicolon.end());
+            rewrites.deferred_semicolon_ends.push(semicolon.end());
         }
         let base_indent = final_layout
             .base_indents
@@ -1865,7 +2224,7 @@ fn format_module_edits(
             rewrites.edits.push(Edit {
                 start: span.start,
                 end: span.end,
-                replacement: formatted.text,
+                replacement: formatted.text.into(),
             });
         }
         rewrites
@@ -1876,11 +2235,9 @@ fn format_module_edits(
     Ok(rewrites)
 }
 
-fn module_declarations(
-    program: &Program<'_>,
-    tokens: &[Token],
-    rules: RewriteRules,
-) -> Vec<ModuleDeclaration> {
+fn module_declarations(parsed: &ParsedScript<'_>, rules: RewriteRules) -> Vec<ModuleDeclaration> {
+    let program = &parsed.program;
+    let tokens = &parsed.tokens;
     let mut collector = NamedExportCollector {
         tokens,
         declarations: Vec::new(),
@@ -1900,7 +2257,8 @@ fn module_declarations(
             }
         }
     }
-    if rules.export_layout {
+    if rules.export_layout && memchr::memmem::find(parsed.source().as_bytes(), b"export").is_some()
+    {
         collector.visit_program(program);
     }
     collector.declarations
@@ -1961,16 +2319,19 @@ impl<'a> Visit<'a> for NamedExportCollector<'_> {
 
 fn collect_layout_edits(
     source: &str,
-    program: &Program<'_>,
-    tokens: &[Token],
+    parsed: &ParsedScript<'_>,
     newline: &str,
     rules: RewriteRules,
     formatted_declarations: &HashMap<u32, bool>,
 ) -> Result<Vec<Edit>, FormatError> {
+    let call_spacing_enabled = rules.multiline_call_spacing != StatementSpacingMode::Off
+        || !rules.single_line_call_spacing.is_off();
+    let expand_unions = rules
+        .union_expansions
+        .is_some_and(|unions| !unions.is_empty());
     if rules.import_spacing == StatementSpacingMode::Off
         && rules.control_flow_spacing == StatementSpacingMode::Off
-        && rules.multiline_call_spacing == StatementSpacingMode::Off
-        && rules.single_line_call_spacing.is_off()
+        && !call_spacing_enabled
         && rules.return_spacing == StatementSpacingMode::Off
         && rules.type_alias_spacing == StatementSpacingMode::Off
         && rules.variable_spacing == StatementSpacingMode::Off
@@ -1978,49 +2339,32 @@ fn collect_layout_edits(
         && rules.type_literal_layout_threshold.is_none()
         && !rules.object_property_spacing
         && rules.class_member_spacing == ClassMemberSpacingMode::Off
-        && rules.union_expansions.is_none_or(HashSet::is_empty)
+        && !expand_unions
     {
         return Ok(Vec::new());
     }
 
-    let call_spacing_enabled = rules.multiline_call_spacing != StatementSpacingMode::Off
-        || !rules.single_line_call_spacing.is_off();
-    let directive_target_lines = typescript_directive_target_lines(source, &program.comments)?;
+    let program = &parsed.program;
+    let directives = parsed.directives()?;
     let line_breaks = (rules.class_member_spacing != ClassMemberSpacingMode::Off
         || rules.object_property_spacing
         || call_spacing_enabled
         || rules.type_literal_layout_threshold.is_some()
-        || rules
-            .union_expansions
-            .is_some_and(|unions| !unions.is_empty())
-        || !directive_target_lines.is_empty())
-    .then(|| LineBreakIndex::new(source));
-    let mut class_directive_lines = directive_target_lines.clone();
-    if rules.class_member_spacing != ClassMemberSpacingMode::Off {
-        let lines = line_breaks.as_ref().unwrap();
-        class_directive_lines.extend(
-            program
-                .comments
-                .iter()
-                .filter(|comment| {
-                    source_slice(source, comment.span)
-                        .is_ok_and(is_line_scoped_typescript_directive)
-                })
-                .map(|comment| lines.line_start(comment.span.end)),
-        );
-    }
+        || expand_unions
+        || !directives.targets.is_empty())
+    .then(|| parsed.lines());
     let mut collector = StatementCollector {
         union_expansions: rules.union_expansions,
         unions: Vec::new(),
         class_member_spacing: rules.class_member_spacing,
-        class_directive_lines: &class_directive_lines,
+        class_directive_lines: &directives.protected,
         source,
-        tokens,
+        tokens: &parsed.tokens,
         formatted_declarations,
-        line_breaks: line_breaks.as_ref(),
+        line_breaks,
         interface_layout_threshold: rules.interface_layout_threshold,
         type_literal_layout_threshold: rules.type_literal_layout_threshold,
-        directive_target_lines: &directive_target_lines,
+        directive_target_lines: &directives.targets,
         object_property_spacing: rules.object_property_spacing,
         control_flow_spacing: rules.control_flow_spacing,
         import_spacing: rules.import_spacing,
@@ -2029,6 +2373,7 @@ fn collect_layout_edits(
         return_spacing: rules.return_spacing,
         type_alias_spacing: rules.type_alias_spacing,
         variable_spacing: rules.variable_spacing,
+        statement_semicolons: rules.statement_semicolons,
         ambient_depth: 0,
         type_declaration_depth: 0,
         current_list: None,
@@ -2045,7 +2390,7 @@ fn collect_layout_edits(
     mark_expanded_layouts(
         &mut collector.lists,
         &mut collector.switches,
-        &collector.type_bodies,
+        &mut collector.type_bodies,
         &mut collector.objects,
         &mut collector.classes,
         &collector.unions,
@@ -2056,7 +2401,7 @@ fn collect_layout_edits(
         &program.comments,
         rules.comment_spacing,
         newline,
-        &directive_target_lines,
+        &directives.targets,
         &collector.lists,
         &collector.switches,
         &collector.type_bodies,
@@ -2064,52 +2409,62 @@ fn collect_layout_edits(
         &collector.classes,
         &collector.unions,
         rules.class_member_spacing,
-        line_breaks.as_ref(),
+        line_breaks,
         &mut edits,
     )?;
     Ok(edits)
 }
 
-fn append_never_comma_edits(
-    source: &str,
-    program: &Program<'_>,
-    tokens: &[Token],
-    rules: RewriteRules,
-    edits: &mut Vec<Edit>,
-) {
+fn append_never_comma_edits(parsed: &ParsedScript<'_>, rules: RewriteRules, edits: &mut Vec<Edit>) {
     if rules.trailing_commas != TrailingCommaMode::Never {
+        return;
+    }
+    // Even in Never mode a generic arrow can need a disambiguating comma.
+    // Otherwise an edit requires a comma just before a closing delimiter.
+    if !parsed.tokens.windows(2).any(|pair| {
+        let close = pair[1].kind();
+        (pair[0].kind() == Kind::Comma
+            && matches!(
+                close,
+                Kind::RParen | Kind::RBrack | Kind::RCurly | Kind::RAngle
+            ))
+            || (close == Kind::RAngle
+                && !matches!(rules.single_arrow_comma, SingleArrowCommaRule::Optional))
+    }) {
         return;
     }
     // Whole module-list replacements already own their optional commas. Keep the separate
     // comma rule active for declarations whose layout was preserved (including directives).
-    edits.sort_by_key(|edit| (edit.start, edit.end));
     let additions = trailing_comma_edits(
-        source,
-        program,
-        tokens,
+        parsed,
         TrailingCommaMode::Never,
         rules.single_arrow_comma,
         rules.import_layout,
-    )
-    .into_iter()
-    .filter(|candidate| {
-        let start = edits.partition_point(|edit| edit.end < candidate.start);
-        !edits[start..]
-            .iter()
-            .take_while(|edit| edit.start <= candidate.end)
-            .any(|edit| bracket_spacing::conflicts(candidate, edit))
-    })
-    .collect::<Vec<_>>();
-    edits.extend(additions);
+    );
+    let existing = edits.len();
+    edits.reserve(additions.len());
+    for span in additions {
+        let candidate = Edit {
+            start: span.start,
+            end: span.end,
+            replacement: if span.is_empty() { "," } else { "" }.into(),
+        };
+        if !candidate.conflicts_with(&edits[..existing]) {
+            edits.push(candidate);
+        }
+    }
+    if edits.len() > existing {
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
 }
 
 struct StatementCollector<'s> {
     union_expansions: Option<&'s HashSet<u32>>,
     unions: Vec<UnionLayout>,
     class_member_spacing: ClassMemberSpacingMode,
-    class_directive_lines: &'s HashSet<u32>,
+    class_directive_lines: &'s [u32],
     classes: Vec<ClassLayout>,
-    directive_target_lines: &'s HashSet<u32>,
+    directive_target_lines: &'s [u32],
     source: &'s str,
     tokens: &'s [Token],
     formatted_declarations: &'s HashMap<u32, bool>,
@@ -2124,6 +2479,7 @@ struct StatementCollector<'s> {
     return_spacing: StatementSpacingMode,
     type_alias_spacing: StatementSpacingMode,
     variable_spacing: StatementSpacingMode,
+    statement_semicolons: SemicolonMode,
     ambient_depth: usize,
     type_declaration_depth: usize,
     current_list: Option<usize>,
@@ -2143,46 +2499,102 @@ impl StatementCollector<'_> {
         statements: &[Statement<'a>],
         container: ListContainer,
     ) -> Option<usize> {
-        let mut items = directives
-            .iter()
-            .map(|directive| StatementShape {
-                span: statement_syntax_span(self.source, self.tokens, directive.span()),
+        let mut items = Vec::with_capacity(directives.len() + statements.len());
+        items.extend(directives.iter().map(|directive| {
+            let full = directive.span();
+            let span = statement_syntax_span(self.source, self.tokens, full);
+            StatementShape {
+                span,
                 target: StatementTarget::Other,
-            })
-            .collect::<Vec<_>>();
+                unfolded: false,
+                end: self
+                    .guard(full, span, statements.first())
+                    .unwrap_or(StatementEnd::Syntax),
+            }
+        }));
         items.extend(
-            statements
-                .iter()
-                .map(|statement| self.statement_shape(statement)),
+            statements.iter().enumerate().map(|(index, statement)| {
+                self.statement_shape(statement, statements.get(index + 1))
+            }),
         );
-        items.sort_by_key(|item| item.span.start);
+        // The directive prologue precedes the statements. Both slices are in source order.
+        debug_assert!(items.is_sorted_by_key(|item| item.span.start));
         if items.is_empty() {
             return None;
         }
         let original_multiline = list_is_multiline(self.source, container.span(), self.line_breaks);
+        // The layout pass cannot split two statements on a directive target.
+        // Do not start a cascade just to move that line past the opening brace.
+        let protected = !original_multiline
+            && !self.directive_target_lines.is_empty()
+            && self.line_breaks.is_some_and(|lines| {
+                self.directive_target_lines
+                    .binary_search(&lines.line_start(container.span().start))
+                    .is_ok()
+            });
         let list_index = self.lists.len();
         self.lists.push(StatementList {
+            queued: ExpansionCauses::default(),
+            protected,
             items,
             container,
             layout_parent: self.current_layout,
             parent_item: self.current_item,
             original_multiline,
             expanded: false,
-            unfolded_items: HashSet::new(),
         });
         Some(list_index)
     }
 
-    fn statement_shape(&self, statement: &Statement<'_>) -> StatementShape {
+    // Oxc attaches a leading ASI guard to the previous declaration. Put
+    // spacing before that guard or each pass adds another gap after it.
+    fn guard(
+        &self,
+        full: Span,
+        syntax: Span,
+        next: Option<&Statement<'_>>,
+    ) -> Option<StatementEnd> {
+        if full.end == syntax.end || self.statement_semicolons != SemicolonMode::AsNeeded {
+            return None;
+        }
+        let next = next?;
+        if !statement_starts_hazardously(self.source, next)
+            || boundary_shares_directive_target_line(
+                self.source,
+                Span::empty(full.end),
+                self.directive_target_lines,
+                self.line_breaks,
+            )
+        {
+            return None;
+        }
+        Some(if full.end == next.span().start {
+            StatementEnd::BeforeGuard
+        } else {
+            StatementEnd::MovableGuard
+        })
+    }
+
+    fn statement_shape(
+        &self,
+        statement: &Statement<'_>,
+        next: Option<&Statement<'_>>,
+    ) -> StatementShape {
         let is_type_alias = self.type_alias_spacing != StatementSpacingMode::Off
             && matches!(
                 statement,
                 Statement::TSTypeAliasDeclaration(declaration) if !declaration.declare
             );
-        let span = if is_type_alias {
-            statement.span()
+        let full = statement.span();
+        let syntax = statement_syntax_span(self.source, self.tokens, full);
+        let end = self
+            .guard(full, syntax, next)
+            .filter(|_| statement_semicolon_eligible(statement))
+            .unwrap_or(StatementEnd::Syntax);
+        let (span, end) = if is_type_alias && full != syntax && end != StatementEnd::BeforeGuard {
+            (full, StatementEnd::DetachedTerminator)
         } else {
-            statement_syntax_span(self.source, self.tokens, statement.span())
+            (syntax, end)
         };
         let target = if self.import_spacing != StatementSpacingMode::Off
             && matches!(statement, Statement::ImportDeclaration(_))
@@ -2244,29 +2656,17 @@ impl StatementCollector<'_> {
         } else {
             StatementTarget::Other
         };
-        StatementShape { span, target }
+        StatementShape {
+            span,
+            target,
+            unfolded: false,
+            end,
+        }
     }
 
     fn braced_container(&self, span: Span) -> Option<ListContainer> {
         let (open, close) = brace_tokens(self.tokens, span)?;
         Some(ListContainer::Braced { span, open, close })
-    }
-
-    fn direct_item(&self, statement: &Statement<'_>) -> Option<ParentItem> {
-        let list_index = self.current_list?;
-        let statement_span = statement_syntax_span(self.source, self.tokens, statement.span());
-        let items = &self.lists[list_index].items;
-        let item_index = items
-            .binary_search_by_key(&statement_span.start, |item| item.span.start)
-            .ok()?;
-        let item_span = items[item_index].span;
-        if item_span.start != statement_span.start || item_span.end != statement_span.end {
-            return None;
-        }
-        Some(ParentItem::Statement {
-            list_index,
-            item_index,
-        })
     }
 }
 
@@ -2309,6 +2709,17 @@ fn is_control_flow_statement(statement: &Statement<'_>) -> bool {
 }
 
 fn statement_syntax_span(source: &str, tokens: &[Token], span: Span) -> Span {
+    // Oxc ends a statement at its last token. A leading ASI guard needs a
+    // line break before the semicolon, possibly followed by a block comment.
+    let Some([.., before, b';']) = source
+        .as_bytes()
+        .get(span.start as usize..span.end as usize)
+    else {
+        return span;
+    };
+    if before.is_ascii_graphic() && *before != b'/' {
+        return span;
+    }
     let tokens = tokens_in_span(tokens, span);
     let [.., previous, semicolon] = tokens else {
         return span;
@@ -2347,6 +2758,7 @@ impl<'a> Visit<'a> for StatementCollector<'_> {
         }
         let union_index = self.unions.len();
         self.unions.push(UnionLayout::collect(
+            self.source,
             self.tokens,
             union,
             self.current_layout,
@@ -2454,6 +2866,7 @@ impl<'a> Visit<'a> for StatementCollector<'_> {
             .map_or(items[item_index].span.end, Token::end);
         }
         self.objects.push(ObjectLayout {
+            queued: ExpansionCauses::default(),
             open,
             close,
             items,
@@ -2477,13 +2890,28 @@ impl<'a> Visit<'a> for StatementCollector<'_> {
         self.current_layout = previous_layout;
     }
 
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
+    fn visit_statements(&mut self, statements: &oxc_allocator::ArenaVec<'a, Statement<'a>>) {
+        let Some(list_index) = self.current_list else {
+            oxc_ast_visit::walk::walk_statements(self, statements);
+            return;
+        };
+        // record_list stores the directives first. Only the direct statements in
+        // this slice can be items. A single unbraced child inherits its parent.
+        let first = self.lists[list_index].items.len() - statements.len();
         let previous_item = self.current_item;
-        if let Some(item) = self.direct_item(statement) {
-            self.current_item = Some(item);
+        for (index, statement) in statements.iter().enumerate() {
+            let item_index = first + index;
+            let item = &self.lists[list_index].items[item_index];
+            // A detached type alias terminator lies outside its syntax span.
+            if item.end != StatementEnd::DetachedTerminator {
+                self.current_item = Some(ParentItem::Statement {
+                    list_index,
+                    item_index,
+                });
+            }
+            self.visit_statement(statement);
+            self.current_item = previous_item;
         }
-        walk_statement(self, statement);
-        self.current_item = previous_item;
     }
 
     fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
@@ -2541,6 +2969,7 @@ impl<'a> Visit<'a> for StatementCollector<'_> {
         };
         let switch_index = self.switches.len();
         self.switches.push(SwitchLayout {
+            queued: ExpansionCauses::default(),
             span: statement.span,
             open,
             close,
@@ -2608,6 +3037,7 @@ impl<'a> Visit<'a> for StatementCollector<'_> {
         {
             let body_index = self.type_bodies.len();
             self.type_bodies.push(TypeBodyLayout {
+                queued: ExpansionCauses::default(),
                 preserve_indent: false,
                 expanded: true,
                 open,
@@ -2649,13 +3079,15 @@ impl<'a> Visit<'a> for StatementCollector<'_> {
         let protected = !self.directive_target_lines.is_empty()
             && self.line_breaks.is_some_and(|lines| {
                 self.directive_target_lines
-                    .contains(&lines.line_start(open.start))
+                    .binary_search(&lines.line_start(open.start))
+                    .is_ok()
             });
         let expanded = usize::try_from(threshold)
             .is_ok_and(|threshold| literal.members.len() > threshold)
             && !protected;
         let body_index = self.type_bodies.len();
         self.type_bodies.push(TypeBodyLayout {
+            queued: ExpansionCauses::default(),
             preserve_indent: true,
             expanded,
             open,
@@ -2751,66 +3183,57 @@ fn case_colon(tokens: &[Token], case: &SwitchCase<'_>) -> Option<Span> {
 fn mark_expanded_layouts(
     lists: &mut [StatementList],
     switches: &mut [SwitchLayout],
-    type_bodies: &[TypeBodyLayout],
+    type_bodies: &mut [TypeBodyLayout],
     objects: &mut [ObjectLayout],
     classes: &mut [ClassLayout],
     unions: &[UnionLayout],
 ) {
     let mut pending = VecDeque::new();
-    let mut queued = HashSet::new();
     for (list_index, list) in lists.iter_mut().enumerate() {
         let cause = initial_list_expansion_cause(list);
         list.expanded = cause.is_some();
         if let Some(cause) = cause {
-            enqueue_layout_expansion(
-                &mut pending,
-                &mut queued,
-                ExpandedLayout::List(list_index),
-                cause,
-            );
+            list.queued
+                .enqueue(&mut pending, ExpandedLayout::List(list_index), cause);
         }
     }
-    for (interface_index, body) in type_bodies.iter().enumerate() {
+    for (interface_index, body) in type_bodies.iter_mut().enumerate() {
         if !body.expanded {
             continue;
         }
-        enqueue_layout_expansion(
+        body.queued.enqueue(
             &mut pending,
-            &mut queued,
             ExpandedLayout::TypeBody(interface_index),
             LayoutExpansionCause::Cascading,
         );
     }
-    for (object_index, object) in objects.iter().enumerate() {
+    for (object_index, object) in objects.iter_mut().enumerate() {
         if object.expanded {
-            enqueue_layout_expansion(
+            object.queued.enqueue(
                 &mut pending,
-                &mut queued,
                 ExpandedLayout::Object(object_index),
                 LayoutExpansionCause::Cascading,
             );
         }
     }
 
-    for (class_index, class) in classes.iter().enumerate() {
+    for (class_index, class) in classes.iter_mut().enumerate() {
         if class.expanded {
-            enqueue_layout_expansion(
+            class.queued.enqueue(
                 &mut pending,
-                &mut queued,
                 ExpandedLayout::Class(class_index),
                 LayoutExpansionCause::Cascading,
             );
         }
     }
 
-    for union_index in 0..unions.len() {
-        enqueue_layout_expansion(
-            &mut pending,
-            &mut queued,
-            ExpandedLayout::Union(union_index),
+    // Every selected union is queued exactly once, including nested ones.
+    pending.extend((0..unions.len()).map(|index| {
+        (
+            ExpandedLayout::Union(index),
             LayoutExpansionCause::Cascading,
-        );
-    }
+        )
+    }));
 
     while let Some((layout, cause)) = pending.pop_front() {
         let (parent, parent_item) = match layout {
@@ -2846,27 +3269,17 @@ fn mark_expanded_layouts(
                 && !lists[list_index].original_multiline
             {
                 lists[list_index].expanded = true;
-                enqueue_layout_expansion(
+                lists[list_index].queued.enqueue(
                     &mut pending,
-                    &mut queued,
                     ExpandedLayout::List(list_index),
                     LayoutExpansionCause::Cascading,
                 );
             }
         }
         match parent {
-            Some(ExpandedLayout::Union(index)) => {
-                enqueue_layout_expansion(
-                    &mut pending,
-                    &mut queued,
-                    ExpandedLayout::Union(index),
-                    LayoutExpansionCause::Cascading,
-                );
-            }
             Some(ExpandedLayout::Class(class_index)) => {
-                enqueue_layout_expansion(
+                classes[class_index].queued.enqueue(
                     &mut pending,
-                    &mut queued,
                     ExpandedLayout::Class(class_index),
                     LayoutExpansionCause::Cascading,
                 );
@@ -2876,9 +3289,8 @@ fn mark_expanded_layouts(
                 if cause == LayoutExpansionCause::DirectStatementSpacing
                     && is_lone_direct_statement_spacing_list(parent_list)
                 {
-                    enqueue_layout_expansion(
+                    parent_list.queued.enqueue(
                         &mut pending,
-                        &mut queued,
                         ExpandedLayout::List(list_index),
                         LayoutExpansionCause::Cascading,
                     );
@@ -2891,16 +3303,15 @@ fn mark_expanded_layouts(
                             list_index: parent_list_index,
                             item_index,
                         }) if parent_list_index == list_index
-                            && parent_list.unfolded_items.insert(item_index)
+                            && !std::mem::replace(&mut parent_list.items[item_index].unfolded, true)
                     )
                 } else {
                     parent_list.expanded = true;
                     true
                 };
                 if participates {
-                    enqueue_layout_expansion(
+                    parent_list.queued.enqueue(
                         &mut pending,
-                        &mut queued,
                         ExpandedLayout::List(list_index),
                         cause,
                     );
@@ -2910,31 +3321,28 @@ fn mark_expanded_layouts(
                 let parent_switch = &mut switches[switch_index];
                 if !parent_switch.original_multiline {
                     parent_switch.expanded = true;
-                    enqueue_layout_expansion(
+                    parent_switch.queued.enqueue(
                         &mut pending,
-                        &mut queued,
                         ExpandedLayout::Switch(switch_index),
                         cause,
                     );
                 }
             }
             Some(ExpandedLayout::Object(object_index)) => {
-                enqueue_layout_expansion(
+                objects[object_index].queued.enqueue(
                     &mut pending,
-                    &mut queued,
                     ExpandedLayout::Object(object_index),
                     LayoutExpansionCause::Cascading,
                 );
             }
             Some(ExpandedLayout::TypeBody(body_index)) => {
-                enqueue_layout_expansion(
+                type_bodies[body_index].queued.enqueue(
                     &mut pending,
-                    &mut queued,
                     ExpandedLayout::TypeBody(body_index),
                     LayoutExpansionCause::Cascading,
                 );
             }
-            None => {}
+            Some(ExpandedLayout::Union(_)) | None => {}
         }
     }
 }
@@ -2975,7 +3383,7 @@ fn mark_parent_item_multiline(
 }
 
 fn initial_list_expansion_cause(list: &StatementList) -> Option<LayoutExpansionCause> {
-    if list.original_multiline || list.items.len() < 2 {
+    if list.original_multiline || list.protected || list.items.len() < 2 {
         return None;
     }
 
@@ -3026,14 +3434,22 @@ fn is_lone_direct_statement_spacing_list(list: &StatementList) -> bool {
         )
 }
 
-fn enqueue_layout_expansion(
-    pending: &mut VecDeque<(ExpandedLayout, LayoutExpansionCause)>,
-    queued: &mut HashSet<(ExpandedLayout, LayoutExpansionCause)>,
-    layout: ExpandedLayout,
-    cause: LayoutExpansionCause,
-) {
-    if queued.insert((layout, cause)) {
-        pending.push_back((layout, cause));
+#[derive(Debug, Default)]
+struct ExpansionCauses(u8);
+
+impl ExpansionCauses {
+    fn enqueue(
+        &mut self,
+        pending: &mut VecDeque<(ExpandedLayout, LayoutExpansionCause)>,
+        layout: ExpandedLayout,
+        cause: LayoutExpansionCause,
+    ) {
+        // A list can propagate both causes. Each only needs one queue entry.
+        let bit = 1 << cause as u8;
+        if self.0 & bit == 0 {
+            self.0 |= bit;
+            pending.push_back((layout, cause));
+        }
     }
 }
 
@@ -3046,7 +3462,7 @@ fn append_layout_edits(
     comments: &[Comment],
     comment_spacing: &CommentSpacing,
     newline: &str,
-    directive_target_lines: &HashSet<u32>,
+    directive_target_lines: &[u32],
     lists: &[StatementList],
     switches: &[SwitchLayout],
     type_bodies: &[TypeBodyLayout],
@@ -3149,7 +3565,7 @@ fn append_list_layout_edits(
     comments: &[Comment],
     comment_spacing: &CommentSpacing,
     newline: &str,
-    directive_target_lines: &HashSet<u32>,
+    directive_target_lines: &[u32],
     lists: &[StatementList],
     switches: &[SwitchLayout],
     objects: &[ObjectLayout],
@@ -3163,7 +3579,7 @@ fn append_list_layout_edits(
 
         let opening_boundary = list_opening_boundary(list);
         let unfold_first = !list.expanded
-            && list.unfolded_items.contains(&0)
+            && list.items[0].unfolded
             && opening_boundary.is_some_and(|span| boundary_is_inline(source, span));
         if (list.expanded || unfold_first)
             && let Some(span) = opening_boundary
@@ -3175,7 +3591,7 @@ fn append_list_layout_edits(
                 source,
                 comments,
                 comment_spacing,
-                span,
+                Boundary::plain(span),
                 newline,
                 &item_indent,
                 edits,
@@ -3187,10 +3603,17 @@ fn append_list_layout_edits(
             let [previous, next] = pair else {
                 unreachable!("windows(2) always contains two statements")
             };
-            let span = Span::new(previous.span.end, next.span.start);
+            let mut span = Span::new(previous.span.end, next.span.start);
+            if previous.end == StatementEnd::BeforeGuard
+                && (matches!(previous.target, StatementTarget::TypeAlias { .. })
+                    || !comments_in_span(comments, span)
+                        .iter()
+                        .any(|comment| comment.position == CommentPosition::Leading))
+            {
+                span.end -= 1;
+            }
             let unfold_boundary = !list.expanded
-                && (list.unfolded_items.contains(&pair_index)
-                    || list.unfolded_items.contains(&(pair_index + 1)))
+                && (previous.unfolded || next.unfolded)
                 && boundary_is_inline(source, span);
             let Some(blank_line) = boundary_blank_line(
                 previous.target,
@@ -3207,11 +3630,27 @@ fn append_list_layout_edits(
             ) {
                 continue;
             }
-            let separator = if blank_line {
-                newline.repeat(2)
-            } else {
-                newline.to_owned()
-            };
+            // A directive after code is a trailing comment. Neither a blank
+            // line nor a break after a leading semicolon may split its target.
+            if !directive_target_lines.is_empty()
+                && (blank_line || source[..span.end as usize].ends_with(';'))
+                && comments_in_span(comments, span)
+                    .last()
+                    .is_some_and(|comment| {
+                        comment.position == CommentPosition::Trailing
+                            && is_line_scoped_typescript_directive(
+                                &source[comment.span.start as usize..comment.span.end as usize],
+                            )
+                            && comment_spacing::line_breaks(
+                                &source[comment.span.end as usize..span.end as usize],
+                            ) == 1
+                            && next_line_start(source, comment.span.end)
+                                == line_start(source, span.end, indents.line_breaks)
+                    })
+            {
+                continue;
+            }
+            let separator = line_separator(newline, blank_line);
             let indent = if list.expanded {
                 expanded_item_indent.clone().unwrap()
             } else if unfold_boundary {
@@ -3245,8 +3684,14 @@ fn append_list_layout_edits(
                 source,
                 comments,
                 comment_spacing,
-                span,
-                &separator,
+                Boundary {
+                    span,
+                    guard: matches!(
+                        previous.end,
+                        StatementEnd::BeforeGuard | StatementEnd::MovableGuard
+                    ),
+                },
+                separator,
                 &indent,
                 edits,
             )?;
@@ -3255,7 +3700,7 @@ fn append_list_layout_edits(
         let last_index = list.items.len() - 1;
         let closing_boundary = list_closing_boundary(list);
         let unfold_last = !list.expanded
-            && list.unfolded_items.contains(&last_index)
+            && list.items[last_index].unfolded
             && closing_boundary.is_some_and(|span| boundary_is_inline(source, span));
         if (list.expanded || unfold_last)
             && let Some(span) = closing_boundary
@@ -3266,7 +3711,7 @@ fn append_list_layout_edits(
                 source,
                 comments,
                 comment_spacing,
-                span,
+                Boundary::plain(span),
                 newline,
                 &base_indent,
                 edits,
@@ -3322,7 +3767,7 @@ fn append_switch_layout_edits(
             source,
             comments,
             comment_spacing,
-            Span::new(switch.open.end, switch.cases[0].start),
+            Boundary::plain(Span::new(switch.open.end, switch.cases[0].start)),
             newline,
             &case_indent,
             edits,
@@ -3332,7 +3777,7 @@ fn append_switch_layout_edits(
                 source,
                 comments,
                 comment_spacing,
-                Span::new(pair[0].end, pair[1].start),
+                Boundary::plain(Span::new(pair[0].end, pair[1].start)),
                 newline,
                 &case_indent,
                 edits,
@@ -3342,7 +3787,10 @@ fn append_switch_layout_edits(
             source,
             comments,
             comment_spacing,
-            Span::new(switch.cases.last().unwrap().end, switch.close.start),
+            Boundary::plain(Span::new(
+                switch.cases.last().unwrap().end,
+                switch.close.start,
+            )),
             newline,
             &switch_indent,
             edits,
@@ -3361,7 +3809,7 @@ fn append_type_body_layout_edits(
     comments: &[Comment],
     comment_spacing: &CommentSpacing,
     newline: &str,
-    directive_target_lines: &HashSet<u32>,
+    directive_target_lines: &[u32],
     lists: &[StatementList],
     switches: &[SwitchLayout],
     objects: &[ObjectLayout],
@@ -3384,7 +3832,7 @@ fn append_type_body_layout_edits(
             source,
             comments,
             comment_spacing,
-            Span::new(body.open.end, first.start),
+            Boundary::plain(Span::new(body.open.end, first.start)),
             newline,
             &first_indent,
             edits,
@@ -3411,7 +3859,7 @@ fn append_type_body_layout_edits(
                 source,
                 comments,
                 comment_spacing,
-                boundary,
+                Boundary::plain(boundary),
                 newline,
                 &member_indent,
                 edits,
@@ -3435,7 +3883,7 @@ fn append_type_body_layout_edits(
                 source,
                 comments,
                 comment_spacing,
-                Span::new(closing_start, body.close.start),
+                Boundary::plain(Span::new(closing_start, body.close.start)),
                 newline,
                 &base_indent,
                 edits,
@@ -3506,11 +3954,7 @@ fn append_object_layout_edits(
                 unreachable!("windows(2) always contains two object items")
             };
             let span = Span::new(previous.boundary_end, next.span.start);
-            let separator = if previous.multiline || next.multiline {
-                newline.repeat(2)
-            } else {
-                newline.to_owned()
-            };
+            let separator = line_separator(newline, previous.multiline || next.multiline);
             let next_indent = if object.expanded {
                 canonical_item_indent.clone()
             } else {
@@ -3531,7 +3975,7 @@ fn append_object_layout_edits(
                 comments,
                 comment_spacing,
                 span,
-                &separator,
+                separator,
                 &next_indent,
                 Some(previous.span.end),
                 Some(next.span.start),
@@ -3573,6 +4017,10 @@ fn append_object_boundary_edit(
     line_breaks: &LineBreakIndex,
     edits: &mut Vec<Edit>,
 ) -> Result<(), FormatError> {
+    let original = source_slice(source, span)?;
+    if original.strip_prefix(separator) == Some(indent) {
+        return Ok(());
+    }
     let mut boundary_comments = comments_in_span(comments, span).to_vec();
     if !boundary_comments.is_empty() {
         let previous_line = previous_end.map(|offset| line_breaks.line_start(offset));
@@ -3585,10 +4033,9 @@ fn append_object_boundary_edit(
             }
         }
     }
-    let original = source_slice(source, span)?;
     let formatted = format_boundary_separator(
         source,
-        span,
+        Boundary::plain(span),
         &boundary_comments,
         comment_spacing,
         separator,
@@ -3598,26 +4045,58 @@ fn append_object_boundary_edit(
         edits.push(Edit {
             start: span.start,
             end: span.end,
-            replacement: formatted,
+            replacement: formatted.into(),
         });
     }
     Ok(())
 }
 
-fn typescript_directive_target_lines(
-    source: &str,
-    comments: &[Comment],
-) -> Result<HashSet<u32>, FormatError> {
-    let mut target_lines = HashSet::new();
-    for comment in comments {
-        if !is_line_scoped_typescript_directive(source_slice(source, comment.span)?) {
-            continue;
+#[derive(Default)]
+struct DirectiveLines {
+    targets: Vec<u32>,
+    protected: Vec<u32>,
+}
+
+impl ParsedScript<'_> {
+    fn directives(&self) -> Result<&DirectiveLines, FormatError> {
+        if let Some(lines) = self.directives.get() {
+            return Ok(lines);
         }
-        if let Some(line_start) = next_line_start(source, comment.span.end) {
-            target_lines.insert(line_start);
+        let source = self.source();
+        let mut lines = DirectiveLines::default();
+        for comment in &self.program.comments {
+            if !is_line_scoped_typescript_directive(source_slice(source, comment.span)?) {
+                continue;
+            }
+            // Expanding a same-line export could move previously unprotected
+            // tokens onto the directive's target line. Protect both lines.
+            lines
+                .protected
+                .push(self.lines().line_start(comment.span.end));
+            if let Some(start) = next_line_start(source, comment.span.end) {
+                lines.protected.push(start);
+                // Spacing after a trailing directive can normalise Unicode line
+                // breaks. A blank line must not start protecting the next one.
+                if comment.position == CommentPosition::Trailing
+                    && source[start as usize..]
+                        .chars()
+                        .take_while(|&ch| is_script_space(ch))
+                        .any(|ch| matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
+                    && source[..comment.span.start as usize]
+                        .trim_end_matches(is_script_space)
+                        .ends_with(';')
+                {
+                    continue;
+                }
+                lines.targets.push(start);
+            }
         }
+        // Targets follow source order, but two directives can share a line.
+        lines.targets.dedup();
+        lines.protected.sort_unstable();
+        lines.protected.dedup();
+        Ok(self.directives.get_or_init(|| lines))
     }
-    Ok(target_lines)
 }
 
 fn is_line_scoped_typescript_directive(comment: &str) -> bool {
@@ -3663,7 +4142,7 @@ fn line_start(source: &str, offset: u32, line_breaks: Option<&LineBreakIndex>) -
 fn boundary_shares_directive_target_line(
     source: &str,
     boundary: Span,
-    directive_target_lines: &HashSet<u32>,
+    directive_target_lines: &[u32],
     line_breaks: Option<&LineBreakIndex>,
 ) -> bool {
     if directive_target_lines.is_empty() {
@@ -3673,7 +4152,7 @@ fn boundary_shares_directive_target_line(
         return false;
     };
     line_start(source, boundary.end, line_breaks).is_some_and(|next_line| {
-        next_line == previous_line && directive_target_lines.contains(&next_line)
+        next_line == previous_line && directive_target_lines.binary_search(&next_line).is_ok()
     })
 }
 
@@ -3793,23 +4272,53 @@ const fn same_single_line_category(statement: StatementTarget, sibling: Statemen
     )
 }
 
+fn line_separator(newline: &str, blank_line: bool) -> &str {
+    match (blank_line, newline) {
+        (true, "\r\n") => "\r\n\r\n",
+        (true, "\n") => "\n\n",
+        _ => newline,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Boundary {
+    span: Span,
+    guard: bool,
+}
+
+impl Boundary {
+    fn plain(span: Span) -> Self {
+        Self { span, guard: false }
+    }
+}
+
 fn append_boundary_edit(
     source: &str,
     comments: &[Comment],
     comment_spacing: &CommentSpacing,
-    span: Span,
+    boundary: Boundary,
     separator: &str,
     indent: &str,
     edits: &mut Vec<Edit>,
 ) -> Result<(), FormatError> {
+    let span = boundary.span;
     let original = source_slice(source, span)?;
-    let formatted =
-        format_boundary_separator(source, span, comments, comment_spacing, separator, indent)?;
+    if original.strip_prefix(separator) == Some(indent) {
+        return Ok(());
+    }
+    let formatted = format_boundary_separator(
+        source,
+        boundary,
+        comments,
+        comment_spacing,
+        separator,
+        indent,
+    )?;
     if original != formatted {
         edits.push(Edit {
             start: span.start,
             end: span.end,
-            replacement: formatted,
+            replacement: formatted.into(),
         });
     }
     Ok(())
@@ -3856,6 +4365,7 @@ struct LayoutIndents<'a> {
     object_bases: Vec<Option<String>>,
     object_items: Vec<Option<String>>,
     line_breaks: Option<&'a LineBreakIndex>,
+    line_feeds: OnceCell<LineBreakIndex>,
 }
 
 impl<'a> LayoutIndents<'a> {
@@ -3890,6 +4400,7 @@ impl<'a> LayoutIndents<'a> {
             object_bases: vec![None; object_count],
             object_items: vec![None; object_count],
             line_breaks,
+            line_feeds: OnceCell::new(),
         }
     }
 
@@ -4143,8 +4654,28 @@ impl<'a> LayoutIndents<'a> {
     }
 
     fn leading_indent(&self, source: &str, offset: u32) -> String {
-        let start = self.line_breaks.map_or(0, |lines| lines.line_start(offset));
-        line_leading_indent_at(&source[start as usize..], offset - start)
+        let Some(lines) = self.line_breaks else {
+            return self.lf_leading_indent(source, offset);
+        };
+        let start = lines.line_start(offset);
+        leading_indent(&source[start as usize..offset as usize])
+    }
+
+    // Object indentation and layouts without a line index treat a bare CR as
+    // whitespace. Only these cases need to find the previous LF separately.
+    fn lf_leading_indent(&self, source: &str, offset: u32) -> String {
+        if let Some(lines) = self.line_breaks {
+            let start = lines.line_start(offset) as usize;
+            if start == 0 || source.as_bytes()[start - 1] == b'\n' {
+                return leading_indent(&source[start..offset as usize]);
+            }
+        }
+        let lines = self.line_feeds.get_or_init(|| LineBreakIndex {
+            offsets: memchr::memchr_iter(b'\n', source.as_bytes())
+                .map(|index| u32::try_from(index).unwrap())
+                .collect(),
+        });
+        leading_indent(&source[lines.line_start(offset) as usize..offset as usize])
     }
 
     fn object_base_indent(
@@ -4164,16 +4695,19 @@ impl<'a> LayoutIndents<'a> {
             && let Some(indent) = line_indent_if_standalone(source, object.close.start)
         {
             indent
+        } else if let Some(
+            parent @ (ParentItem::ObjectProperty { .. } | ParentItem::ClassMember { .. }),
+        ) = object.parent_item
+        {
+            self.parent_item_indent(source, lists, switches, objects, parent)
         } else {
-            let source_indent = line_leading_indent_at(source, object.open.start);
-            match object.parent_item {
-                Some(
-                    parent @ (ParentItem::ObjectProperty { .. } | ParentItem::ClassMember { .. }),
-                ) => self.parent_item_indent(source, lists, switches, objects, parent),
-                Some(parent) if source_indent.is_empty() => {
-                    self.parent_item_indent(source, lists, switches, objects, parent)
-                }
-                Some(_) | None => source_indent,
+            let source_indent = self.lf_leading_indent(source, object.open.start);
+            if source_indent.is_empty()
+                && let Some(parent) = object.parent_item
+            {
+                self.parent_item_indent(source, lists, switches, objects, parent)
+            } else {
+                source_indent
             }
         };
         self.object_bases[object_index] = Some(indent.clone());
@@ -4333,13 +4867,13 @@ fn line_indent_at(source: &str, offset: u32) -> String {
     line_indent_if_standalone(source, offset).unwrap_or_default()
 }
 
-fn line_leading_indent_at(source: &str, offset: u32) -> String {
-    let prefix = source.get(..offset as usize).unwrap_or(source);
-    #[cfg(test)]
-    LEADING_INDENT_PREFIX_BYTES.set(LEADING_INDENT_PREFIX_BYTES.get() + prefix.len());
-    let line = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
+fn leading_indent(line: &str) -> String {
     line.chars()
-        .take_while(|character| matches!(character, ' ' | '\t' | '\r'))
+        .take_while(|character| {
+            #[cfg(test)]
+            LEADING_INDENT_PREFIX_BYTES.set(LEADING_INDENT_PREFIX_BYTES.get() + 1);
+            matches!(character, ' ' | '\t' | '\r')
+        })
         .filter(|character| *character != '\r')
         .collect()
 }
@@ -4347,10 +4881,22 @@ fn line_leading_indent_at(source: &str, offset: u32) -> String {
 fn line_indent_if_standalone(source: &str, offset: u32) -> Option<String> {
     standalone_indent_scan();
     let prefix = source.get(..offset as usize).unwrap_or(source);
-    #[cfg(test)]
-    RAW_INDENT_PREFIX_BYTES.set(RAW_INDENT_PREFIX_BYTES.get() + prefix.len());
-    let line = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
-    standalone_indent(line)
+    standalone_prefix(prefix).map(|indent| indent.trim_end_matches('\r').to_owned())
+}
+
+fn standalone_prefix(prefix: &str) -> Option<&str> {
+    // On a long line, stop at the previous token instead of finding the line start.
+    let mut start = prefix.len();
+    for &byte in prefix.as_bytes().iter().rev() {
+        #[cfg(test)]
+        RAW_INDENT_PREFIX_BYTES.set(RAW_INDENT_PREFIX_BYTES.get() + 1);
+        match byte {
+            b' ' | b'\t' | b'\r' => start -= 1,
+            b'\n' => break,
+            _ => return None,
+        }
+    }
+    Some(&prefix[start..])
 }
 
 fn line_indent_if_standalone_indexed(
@@ -4378,33 +4924,35 @@ fn standalone_indent(line: &str) -> Option<String> {
 
 fn line_indent_before_guard(source: &str, offset: u32) -> Option<String> {
     let prefix = source.get(..offset as usize).unwrap_or(source);
-    let line = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
-    let before_guard = line
+    let before_guard = prefix
         .trim_end_matches('\r')
         .trim_end_matches([' ', '\t'])
         .strip_suffix(';')?;
-    before_guard
-        .chars()
-        .all(|character| matches!(character, ' ' | '\t'))
-        .then(|| before_guard.to_owned())
+    standalone_prefix(before_guard)
+        .filter(|indent| !indent.contains('\r'))
+        .map(str::to_owned)
 }
 
 fn semicolon_after_trailing_comment_end(
     source: &str,
     trailing_end: u32,
     leading_start: u32,
+    next_start: u32,
 ) -> Result<Option<u32>, FormatError> {
     let suffix = source_slice(source, Span::new(trailing_end, leading_start))?;
-    if !suffix
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .eq([';'])
-    {
-        return Ok(None);
-    }
-    let Some(relative_end) = suffix.find(';').and_then(|start| start.checked_add(1)) else {
+    // An internal BOM can separate an ASI guard from a comment. Never
+    // discard the semicolon before an expression that could join its sibling.
+    let gap = |ch: char| {
+        ch.is_whitespace()
+            || ch == BOM && hazardous_prefix(&source.as_bytes()[next_start as usize..])
+    };
+    let Some(rest) = suffix.trim_start_matches(gap).strip_prefix(';') else {
         return Ok(None);
     };
+    if !rest.chars().all(gap) {
+        return Ok(None);
+    }
+    let relative_end = suffix.len() - rest.len();
     let relative_end = u32::try_from(relative_end)
         .map_err(|_| FormatError::internal("statement boundary exceeded source spans"))?;
     trailing_end
@@ -4415,18 +4963,18 @@ fn semicolon_after_trailing_comment_end(
 
 fn format_boundary_separator(
     source: &str,
-    span: Span,
+    boundary: Boundary,
     comments: &[Comment],
     comment_spacing: &CommentSpacing,
     separator: &str,
     indent: &str,
 ) -> Result<String, FormatError> {
     let formatted = format_boundary_separator_without_comment_spacing(
-        source, span, comments, separator, indent,
+        source, boundary, comments, separator, indent,
     )?;
     comment_spacing.boundary(
         source,
-        span,
+        boundary.span,
         comments,
         formatted,
         detect_newline(separator, None),
@@ -4435,11 +4983,12 @@ fn format_boundary_separator(
 
 fn format_boundary_separator_without_comment_spacing(
     source: &str,
-    span: Span,
+    boundary: Boundary,
     comments: &[Comment],
     statement_separator: &str,
     indent: &str,
 ) -> Result<String, FormatError> {
+    let span = boundary.span;
     let boundary_comments = comments_in_span(comments, span);
     if boundary_comments.is_empty() {
         let original = source_slice(source, span)?;
@@ -4504,26 +5053,25 @@ fn format_boundary_separator_without_comment_spacing(
         }
     }
 
-    if let Some(semicolon_end) =
-        semicolon_after_trailing_comment_end(source, trailing_end, leading_start)?
-    {
-        let mut output = source_slice(source, Span::new(span.start, semicolon_end))?.to_owned();
-        output.push_str(statement_separator);
-        output.push_str(indent);
-        append_leading_comments_and_destination(
-            &mut output,
-            source,
-            boundary_comments,
-            leading_start,
-            span.end,
-            statement_separator,
-            indent,
-        )?;
-        return Ok(output);
-    }
+    let semicolon =
+        semicolon_after_trailing_comment_end(source, trailing_end, leading_start, span.end)?;
+    // U+FEFF is valid script whitespace. When it hides a guard in a
+    // comment gap, move the guard with the expression in one step. Otherwise
+    // the semicolon pass can leave an extra line at the old position.
+    let attach_guard = boundary.guard
+        && semicolon.is_some()
+        && source_slice(source, Span::new(trailing_end, leading_start))?.contains(BOM);
+    let prefix_end = if attach_guard {
+        trailing_end
+    } else {
+        semicolon.unwrap_or(trailing_end)
+    };
 
-    let mut output = String::new();
-    output.push_str(source_slice(source, Span::new(span.start, trailing_end))?);
+    let prefix = source_slice(source, Span::new(span.start, prefix_end))?;
+    let mut output = String::with_capacity(
+        prefix.len() + statement_separator.len() + indent.len() + usize::from(attach_guard),
+    );
+    output.push_str(prefix);
     output.push_str(statement_separator);
     output.push_str(indent);
     append_leading_comments_and_destination(
@@ -4535,6 +5083,9 @@ fn format_boundary_separator_without_comment_spacing(
         statement_separator,
         indent,
     )?;
+    if attach_guard {
+        output.push(';');
+    }
     Ok(output)
 }
 
@@ -4655,7 +5206,7 @@ fn format_module_declaration(
         .then_some(attribute_comma)
         .flatten();
     let text = if let Some((left_brace, right_brace)) = named_braces {
-        let flat = format_named_module(
+        format_named_module(
             span,
             left_brace,
             right_brace,
@@ -4665,35 +5216,13 @@ fn format_module_declaration(
             comment_spacing,
             preserve_comments,
             newline,
-            false,
+            line_width,
+            semicolon_shape,
             base_indent,
             trailing_commas,
             curly_spacing,
             omitted_attribute_comma,
-        )?;
-        let effective_width = semicolon_shape
-            .adjust_width(flat.chars().count())
-            .saturating_add(base_indent.chars().count());
-        if contains_line_break(&flat) || effective_width > line_width as usize {
-            format_named_module(
-                span,
-                left_brace,
-                right_brace,
-                source,
-                tokens,
-                comments,
-                comment_spacing,
-                preserve_comments,
-                newline,
-                true,
-                base_indent,
-                trailing_commas,
-                curly_spacing,
-                omitted_attribute_comma,
-            )?
-        } else {
-            flat
-        }
+        )?
     } else {
         canonicalize_range(
             span,
@@ -4772,64 +5301,21 @@ fn format_named_module(
     comment_spacing: &CommentSpacing,
     preserve_comments: bool,
     newline: &str,
-    multiline: bool,
+    line_width: u32,
+    semicolon_shape: ModuleSemicolonShape,
     base_indent: &str,
     trailing_commas: TrailingCommaMode,
     curly_spacing: BracketSpacingMode,
     omitted_attribute_comma: Option<Span>,
 ) -> Result<String, FormatError> {
-    let prefix = canonicalize_range(
-        Span::new(declaration_span.start, left_brace.start),
-        source,
-        tokens,
-        comments,
-        comment_spacing,
-        preserve_comments,
-        newline,
-        curly_spacing,
-        false,
-        None,
-    )?;
-    let suffix = canonicalize_range(
-        Span::new(right_brace.end, declaration_span.end),
-        source,
-        tokens,
-        comments,
-        comment_spacing,
-        preserve_comments,
-        newline,
-        curly_spacing,
-        false,
-        omitted_attribute_comma,
-    )?;
-    let ranges = named_segments(
-        left_brace.end,
-        right_brace.start,
-        tokens,
-        source,
-        comments,
-        preserve_comments,
-    )?;
-    let preserve_trailing_comma = match trailing_commas {
-        TrailingCommaMode::Never => false,
-        TrailingCommaMode::Always => multiline,
-        TrailingCommaMode::Off => {
-            tokens_in_span(tokens, Span::new(left_brace.end, right_brace.start))
-                .last()
-                .is_some_and(|token| token.kind() == Kind::Comma)
-        }
-    };
-    let last_token_segment = ranges
-        .iter()
-        .rposition(|segment| range_has_token(segment.span, tokens));
-    let mut segments = Vec::new();
-    for (index, segment) in ranges.into_iter().enumerate() {
-        let has_token = range_has_token(segment.span, tokens);
-        let add_comma = has_token
-            && last_token_segment
-                .is_some_and(|last| index < last || (index == last && preserve_trailing_comma));
-        let segment = canonicalize_range(
-            segment.span,
+    // Both brace spans come from this declaration's token slice.
+    let open =
+        tokens.partition_point(|token| span_lookup_comparison(token.start() < left_brace.start));
+    let close =
+        tokens.partition_point(|token| span_lookup_comparison(token.start() < right_brace.start));
+    let format_segment = |span, tokens: &[Token], add_comma, omit| {
+        canonicalize_range(
+            span,
             source,
             tokens,
             comments,
@@ -4838,23 +5324,108 @@ fn format_named_module(
             newline,
             curly_spacing,
             add_comma,
-            segment.omitted_comma,
-        )?;
+            omit,
+        )
+    };
+    let prefix_span = Span::new(declaration_span.start, left_brace.start);
+    let mut prefix = format_segment(prefix_span, &tokens[..open], false, None)?;
+    let suffix_span = Span::new(right_brace.end, declaration_span.end);
+    let suffix = format_segment(
+        suffix_span,
+        &tokens[close + 1..],
+        false,
+        omitted_attribute_comma,
+    )?;
+    let inner = &tokens[open + 1..close];
+    let separators = inner
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.kind() == Kind::Comma)
+        .map(|(index, token)| (index, token.span()))
+        .chain(std::iter::once((inner.len(), right_brace)));
+    let mut segments = Vec::with_capacity(separators.clone().count());
+    let mut trailing = None;
+    let mut start = left_brace.end;
+    let mut first = 0;
+    for (index, separator) in separators {
+        let (end, next) = if preserve_comments && index < inner.len() {
+            split_after_inline_comments(source, comments, separator, right_brace.start)?
+        } else {
+            (separator.start, separator.end)
+        };
+        let span = Span::new(start, end);
+        let tokens = &inner[first..index];
+        let last = index + 1 >= inner.len();
+        let add_comma = !last || (trailing_commas == TrailingCommaMode::Off && index < inner.len());
+        let segment = format_segment(span, tokens, add_comma, None)?;
         if !segment.text.is_empty() {
+            if last && !tokens.is_empty() && trailing_commas == TrailingCommaMode::Always {
+                trailing = Some((segments.len(), span, tokens));
+            }
             segments.push(segment);
         }
+        first = index + 1;
+        start = next;
     }
 
-    Ok(assemble_named_module(
-        prefix,
-        &suffix,
-        &segments,
-        newline,
-        multiline,
-        base_indent,
-        comment_spacing.enabled(),
-        curly_spacing,
-    ))
+    let render = |prefix: &mut CanonicalText, segments: &[CanonicalText], multiline| {
+        assemble_named_module(
+            prefix,
+            &suffix,
+            segments,
+            newline,
+            multiline,
+            base_indent,
+            comment_spacing.enabled(),
+            curly_spacing,
+        );
+    };
+    let prefix_len = prefix.text.len();
+    let segment_bytes = segments
+        .iter()
+        .map(|segment| segment.text.len() + 1)
+        .sum::<usize>();
+    prefix.text.reserve(segment_bytes + suffix.text.len() + 5);
+    render(&mut prefix, &segments, false);
+    let width = semicolon_shape
+        .adjust_width(prefix.text.chars().count())
+        .saturating_add(base_indent.chars().count());
+    if contains_line_break(&prefix.text) || width > line_width as usize {
+        // Only the last specifier can gain a comma in the multiline form.
+        // Reuse every other segment, including comments after that specifier.
+        if let Some((index, span, tokens)) = trailing {
+            if comments.is_empty() {
+                segments[index].text.push(',');
+            } else {
+                segments[index] = format_segment(span, tokens, true, None)?;
+            }
+        }
+        prefix.text.truncate(prefix_len);
+        render(&mut prefix, &segments, true);
+    }
+    Ok(prefix.text)
+}
+
+// Inline comments after a comma stay with the preceding specifier.
+fn split_after_inline_comments(
+    source: &str,
+    comments: &[Comment],
+    comma: Span,
+    list_end: u32,
+) -> Result<(u32, u32), FormatError> {
+    let mut end = comma.start;
+    let mut next = comma.end;
+    for comment in comments_in_span(comments, Span::new(next, list_end)) {
+        let gap = source_slice(source, Span::new(next, comment.span.start))?;
+        if !gap.chars().all(|character| {
+            character.is_whitespace() && !matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+        }) {
+            break;
+        }
+        end = comment.span.end;
+        next = end;
+    }
+    Ok((end, next))
 }
 
 #[allow(
@@ -4862,7 +5433,7 @@ fn format_named_module(
     reason = "the module renderer needs its segments, layout, and independent spacing rules"
 )]
 fn assemble_named_module(
-    prefix: CanonicalText,
+    prefix: &mut CanonicalText,
     suffix: &CanonicalText,
     segments: &[CanonicalText],
     newline: &str,
@@ -4870,10 +5441,10 @@ fn assemble_named_module(
     base_indent: &str,
     preserve_comment_layout: bool,
     curly_spacing: BracketSpacingMode,
-) -> String {
-    let mut output = prefix.text;
+) {
+    let output = &mut prefix.text;
     push_module_separator(
-        &mut output,
+        output,
         prefix.trailing_lines,
         prefix.ends_line_comment,
         newline,
@@ -4890,19 +5461,20 @@ fn assemble_named_module(
                 .leading_lines
                 .or_else(|| previous.and_then(|segment| segment.trailing_lines))
                 .unwrap_or(1);
-            output.push_str(&newline.repeat(lines));
-            output.push_str(&indent_lines(
+            push_newlines(output, newline, lines);
+            push_indented_lines(
+                output,
                 &segment.text,
                 &item_indent,
                 &segment.verbatim_comments,
                 preserve_comment_layout,
-            ));
+            );
         }
         let lines = segments
             .last()
             .and_then(|segment| segment.trailing_lines)
             .unwrap_or(1);
-        output.push_str(&newline.repeat(lines));
+        push_newlines(output, newline, lines);
         output.push_str(base_indent);
         output.push('}');
     } else {
@@ -4916,7 +5488,7 @@ fn assemble_named_module(
                 || curly_spacing != BracketSpacingMode::Never
                 || lines.is_some_and(|lines| lines > 0)
             {
-                push_module_separator(&mut output, lines, line_comment, newline);
+                push_module_separator(output, lines, line_comment, newline);
             }
             output.push_str(&segment.text);
         }
@@ -4925,83 +5497,25 @@ fn assemble_named_module(
             || last.trailing_lines.is_some_and(|lines| lines > 0)
             || last.ends_line_comment
         {
-            push_module_separator(
-                &mut output,
-                last.trailing_lines,
-                last.ends_line_comment,
-                newline,
-            );
+            push_module_separator(output, last.trailing_lines, last.ends_line_comment, newline);
         }
         output.push('}');
     }
 
     if !suffix.text.is_empty() {
         if !suffix.text.starts_with(';') || suffix.leading_lines.is_some_and(|lines| lines > 0) {
-            push_module_separator(&mut output, suffix.leading_lines, false, newline);
+            push_module_separator(output, suffix.leading_lines, false, newline);
         }
         output.push_str(&suffix.text);
     }
-    output
-}
-
-struct NamedSegment {
-    span: Span,
-    omitted_comma: Option<Span>,
-}
-
-fn named_segments(
-    start: u32,
-    end: u32,
-    tokens: &[Token],
-    source: &str,
-    comments: &[Comment],
-    preserve_trailing: bool,
-) -> Result<Vec<NamedSegment>, FormatError> {
-    let mut ranges = Vec::new();
-    let mut segment_start = start;
-    for token in tokens_in_span(tokens, Span::new(start, end)) {
-        if token.kind() != Kind::Comma {
-            continue;
-        }
-        let mut segment_end = token.start();
-        let mut next_start = token.end();
-        if preserve_trailing {
-            for comment in comments_in_span(comments, Span::new(token.end(), end)) {
-                let gap = source_slice(source, Span::new(next_start, comment.span.start))?;
-                if !gap.chars().all(|character| {
-                    character.is_whitespace()
-                        && !matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-                }) {
-                    break;
-                }
-                segment_end = comment.span.end;
-                next_start = comment.span.end;
-            }
-        }
-        ranges.push(NamedSegment {
-            span: Span::new(segment_start, segment_end),
-            omitted_comma: (segment_end > token.start()).then(|| token.span()),
-        });
-        segment_start = next_start;
-    }
-    ranges.push(NamedSegment {
-        span: Span::new(segment_start, end),
-        omitted_comma: None,
-    });
-    Ok(ranges)
-}
-
-fn range_has_token(range: Span, tokens: &[Token]) -> bool {
-    !tokens_in_span(tokens, range).is_empty()
 }
 
 fn tokens_in_span(tokens: &[Token], span: Span) -> &[Token] {
     let start = tokens.partition_point(|token| span_lookup_comparison(token.start() < span.start));
-    let end = start
-        + tokens[start..].partition_point(|token| {
-            span_lookup_comparison(token.start() < span.end && token.end() <= span.end)
-        });
-    &tokens[start..end]
+    let end = tokens.partition_point(|token| {
+        span_lookup_comparison(token.start() < span.end && token.end() <= span.end)
+    });
+    &tokens[start..end.max(start)]
 }
 
 fn comments_in_span(comments: &[Comment], span: Span) -> &[Comment] {
@@ -5051,47 +5565,50 @@ fn canonicalize_range(
     comma_after_last_token: bool,
     omitted_token: Option<Span>,
 ) -> Result<CanonicalText, FormatError> {
-    let tokens = tokens_in_span(tokens, range);
     let comments = comments_in_span(comments, range);
-    let mut items = Vec::new();
-    for token in tokens
+    // Tokens and comments are already in source order. Merge them while
+    // writing so each item is visited once and no sorted copy is needed.
+    let mut tokens = tokens
         .iter()
         .filter(|token| omitted_token != Some(token.span()))
-    {
-        items.push(LexicalItem {
-            span: token.span(),
-            text: source_slice(source, token.span())?,
-            kind: LexicalKind::Token(token.kind()),
-        });
-    }
-    for comment in comments {
-        items.push(LexicalItem {
-            span: comment.span,
-            text: source_slice(source, comment.span)?,
-            kind: match comment.kind {
+        .peekable();
+    let mut comments = comments.iter().peekable();
+    let mut previous: Option<LexicalItem<'_>> = None;
+    let mut leading_lines = None;
+    let mut output =
+        String::with_capacity(range.size() as usize + usize::from(comma_after_last_token));
+    let mut verbatim_comments = Vec::new();
+    loop {
+        let (span, kind) = if let Some(comment) = comments.next_if(|comment| {
+            tokens
+                .peek()
+                .is_none_or(|token| comment.span.start < token.start())
+        }) {
+            let kind = match comment.kind {
                 CommentKind::Line | CommentKind::HtmlOpen | CommentKind::HtmlClose => {
                     LexicalKind::LineComment
                 }
                 CommentKind::SingleLineBlock | CommentKind::MultiLineBlock => {
                     LexicalKind::BlockComment
                 }
-            },
-        });
-    }
-    items.sort_by_key(|item| item.span.start);
-
-    let last_token = items
-        .iter()
-        .rposition(|item| matches!(item.kind, LexicalKind::Token(_)));
-    let mut output = String::new();
-    let mut verbatim_comments = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        if let Some(previous) = index.checked_sub(1).and_then(|index| items.get(index)) {
+            };
+            (comment.span, kind)
+        } else if let Some(token) = tokens.next() {
+            (token.span(), LexicalKind::Token(token.kind()))
+        } else {
+            break;
+        };
+        let item = LexicalItem {
+            span,
+            text: source_slice(source, span)?,
+            kind,
+        };
+        if let Some(previous) = &previous {
             if let Some(lines) = comment_spacing
                 .before(item.span.start)
                 .filter(|lines| *lines > 0)
             {
-                output.push_str(&newline.repeat(lines));
+                push_newlines(&mut output, newline, lines);
             } else {
                 let preserve_inline_comment = preserve_comments
                     && matches!(previous.kind, LexicalKind::BlockComment)
@@ -5101,33 +5618,36 @@ fn canonicalize_range(
                     )?);
                 output.push_str(item_separator(
                     previous,
-                    item,
+                    &item,
                     newline,
                     curly_spacing,
                     preserve_inline_comment,
                 ));
             }
+        } else {
+            leading_lines = comment_spacing.before(span.start);
         }
         let start = u32::try_from(output.len()).unwrap();
         output.push_str(item.text);
         if matches!(item.kind, LexicalKind::BlockComment) && preserve_comments {
             verbatim_comments.push(Span::new(start, u32::try_from(output.len()).unwrap()));
         }
-        if comma_after_last_token && last_token == Some(index) {
+        if comma_after_last_token
+            && matches!(kind, LexicalKind::Token(_))
+            && tokens.peek().is_none()
+        {
             output.push(',');
         }
+        previous = Some(item);
     }
 
     Ok(CanonicalText {
-        leading_lines: items
-            .first()
-            .and_then(|item| comment_spacing.before(item.span.start)),
-        trailing_lines: items
-            .last()
+        leading_lines,
+        trailing_lines: previous
+            .as_ref()
             .and_then(|item| comment_spacing.after(item.span.end)),
         verbatim_comments,
-        ends_line_comment: items
-            .last()
+        ends_line_comment: previous
             .is_some_and(|item| matches!(item.kind, LexicalKind::LineComment)),
         text: output,
     })
@@ -5172,6 +5692,12 @@ fn push_separator_after(output: &mut String, line_comment: bool, newline: &str) 
     }
 }
 
+fn push_newlines(output: &mut String, newline: &str, lines: usize) {
+    for _ in 0..lines {
+        output.push_str(newline);
+    }
+}
+
 fn push_module_separator(
     output: &mut String,
     lines: Option<usize>,
@@ -5179,62 +5705,57 @@ fn push_module_separator(
     newline: &str,
 ) {
     if let Some(lines) = lines.filter(|lines| *lines > 0) {
-        output.push_str(&newline.repeat(lines));
+        push_newlines(output, newline, lines);
     } else {
         push_separator_after(output, line_comment, newline);
     }
 }
 
-fn indent_lines(
+fn push_indented_lines(
+    output: &mut String,
     text: &str,
     indent: &str,
     verbatim_comments: &[Span],
     preserve_comment_layout: bool,
-) -> String {
-    let mut output = String::with_capacity(text.len() + indent.len());
+) {
     output.push_str(indent);
-    let mut comment_index = 0;
-    let mut characters = text.char_indices().peekable();
-    while let Some((offset, character)) = characters.next() {
-        output.push(character);
-        while verbatim_comments
-            .get(comment_index)
-            .is_some_and(|span| span.end as usize <= offset)
+    let mut comments = verbatim_comments.iter().peekable();
+    let mut start = 0;
+    for offset in memchr::memchr_iter(b'\n', text.as_bytes()) {
+        while comments
+            .next_if(|span| span.end as usize <= offset)
+            .is_some()
+        {}
+        if comments
+            .peek()
+            .is_some_and(|span| span.start as usize <= offset)
         {
-            comment_index += 1;
+            continue;
         }
-        let verbatim = verbatim_comments
-            .get(comment_index)
-            .is_some_and(|span| (span.start as usize) <= offset && offset < span.end as usize);
-        if character == '\n'
-            && !verbatim
-            && (!preserve_comment_layout
-                || characters
-                    .peek()
-                    .is_some_and(|(_, next)| !matches!(next, '\n' | '\r')))
+        let next = offset + 1;
+        if preserve_comment_layout
+            && matches!(text.as_bytes().get(next), None | Some(b'\n' | b'\r'))
         {
-            output.push_str(indent);
+            continue;
         }
+        output.push_str(&text[start..next]);
+        output.push_str(indent);
+        start = next;
     }
-    output
+    output.push_str(&text[start..]);
 }
 
 pub(crate) fn detect_newline(source: &str, fallback: Option<&'static str>) -> &'static str {
     let bytes = source.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'\n' {
-            return if index > 0 && bytes[index - 1] == b'\r' {
-                "\r\n"
-            } else {
-                "\n"
-            };
-        }
+    match memchr::memchr(b'\n', bytes) {
+        Some(index) if index > 0 && bytes[index - 1] == b'\r' => "\r\n",
+        Some(_) => "\n",
+        None => fallback.unwrap_or("\n"),
     }
-    fallback.unwrap_or("\n")
 }
 
 fn contains_line_break(text: &str) -> bool {
-    text.contains(['\n', '\r'])
+    memchr::memchr2(b'\n', b'\r', text.as_bytes()).is_some()
 }
 
 fn source_slice(source: &str, span: Span) -> Result<&str, FormatError> {
@@ -5244,11 +5765,46 @@ fn source_slice(source: &str, span: Span) -> Result<&str, FormatError> {
 }
 
 fn apply_edits(source: &str, edits: &[Edit]) -> Result<String, FormatError> {
-    let mut output = String::with_capacity(source.len());
+    apply_replacements(
+        source,
+        edits
+            .iter()
+            .map(|edit| (edit.start, edit.end, edit.replacement.as_ref())),
+    )
+}
+
+// An empty span inserts the punctuation. A non-empty span removes it.
+fn apply_punctuation(
+    source: &str,
+    mut spans: Vec<Span>,
+    mark: &str,
+) -> Result<Option<String>, FormatError> {
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    spans.sort_by_key(|span| (span.start, span.end));
+    let edits = spans.iter().map(|span| {
+        (
+            span.start,
+            span.end,
+            if span.is_empty() { mark } else { "" },
+        )
+    });
+    apply_replacements(source, edits).map(Some)
+}
+
+fn apply_replacements<'a>(
+    source: &str,
+    edits: impl Iterator<Item = (u32, u32, &'a str)> + Clone,
+) -> Result<String, FormatError> {
+    let capacity = edits.clone().fold(source.len(), |len, (start, end, text)| {
+        len.saturating_sub(end.saturating_sub(start) as usize) + text.len()
+    });
+    let mut output = String::with_capacity(capacity);
     let mut cursor = 0;
-    for edit in edits {
-        let start = edit.start as usize;
-        let end = edit.end as usize;
+    for (start, end, text) in edits {
+        let start = start as usize;
+        let end = end as usize;
         if start < cursor || end < start {
             return Err(FormatError::internal("source rewrite edits overlapped"));
         }
@@ -5256,7 +5812,7 @@ fn apply_edits(source: &str, edits: &[Edit]) -> Result<String, FormatError> {
             .get(cursor..start)
             .ok_or_else(|| FormatError::internal("source rewrite edit was out of bounds"))?;
         output.push_str(unchanged);
-        output.push_str(&edit.replacement);
+        output.push_str(text);
         cursor = end;
     }
     let unchanged = source
@@ -5312,6 +5868,7 @@ pub fn benchmark_verify(file_name: &Path, source: &str) -> Result<(), FormatErro
         &parsed.program,
         source,
         QuoteStyle::Off,
+        allocator.used_bytes(),
     )
 }
 
@@ -5326,11 +5883,12 @@ mod tests {
 
     use super::{
         CORRUPT_REWRITE_FOR_TEST, DEFERRED_IMPORT_BOUNDARY_LOOKUPS, IMPORT_MULTILINE_SCANS,
-        INDENT_RESOLUTIONS, LINE_BREAK_INDEX_BUILDS, LINE_BREAK_QUERIES, LINE_START_INDEX_QUERIES,
-        LIST_MULTILINE_INDEX_QUERIES, NAMED_BRACE_TOKEN_SCANS, PARENTHESIS_INDEX_BUILDS,
-        PARENTHESIS_LOOKUPS, RAW_INDENT_PREFIX_BYTES, RAW_LINE_START_SCANS,
-        RAW_LIST_MULTILINE_SCANS, SPAN_LOOKUP_COMPARISONS, STANDALONE_INDENT_SCANS,
-        TOKEN_PARSER_RUNS, TYPE_ALIAS_MULTILINE_SCANS, VARIABLE_MULTILINE_SCANS, parse, verify,
+        INDENT_RESOLUTIONS, LEADING_INDENT_PREFIX_BYTES, LINE_BREAK_INDEX_BUILDS,
+        LINE_BREAK_QUERIES, LINE_START_INDEX_QUERIES, LIST_MULTILINE_INDEX_QUERIES,
+        NAMED_BRACE_TOKEN_SCANS, PARENTHESIS_LOOKUPS, PARENTHESIS_PREFIX_SCANS,
+        RAW_INDENT_PREFIX_BYTES, RAW_LINE_START_SCANS, RAW_LIST_MULTILINE_SCANS,
+        REWRITE_PARSER_RUNS, SPAN_LOOKUP_COMPARISONS, STANDALONE_INDENT_SCANS, TOKEN_PARSER_RUNS,
+        TYPE_ALIAS_MULTILINE_SCANS, VARIABLE_MULTILINE_SCANS, parse, verify,
     };
     use crate::{
         ClassMemberSpacingMode, FormatConfig, InterfaceLayoutMode, InterfaceLayoutRule, QuoteStyle,
@@ -5713,7 +6271,8 @@ mod tests {
         RAW_LINE_START_SCANS.set(0);
         format_text(Path::new("commented-object.ts"), &commented, &config).unwrap();
         assert_eq!(RAW_LINE_START_SCANS.get(), 0);
-        assert_eq!(LINE_START_INDEX_QUERIES.get(), (property_count - 1) * 2);
+        // Each boundary checks both sides. The object also looks up its base indent.
+        assert_eq!(LINE_START_INDEX_QUERIES.get(), (property_count - 1) * 2 + 1);
     }
 
     #[test]
@@ -6450,6 +7009,199 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_prefix_updates_from_nested_unary_signs() {
+        let config = SemicolonConfig {
+            statements: SemicolonMode::AsNeeded,
+            ..semicolons_off()
+        };
+        let source = "work();\n++i;\n--j;\n+ +i;\n- -j;";
+        let expected = "work()\n++i\n--j\n;+ +i\n;- -j";
+        assert_eq!(format_semicolons("sample.js", source, config), expected);
+    }
+
+    #[test]
+    fn finds_semicolons_around_comments_without_collecting_tokens() {
+        let config = SemicolonConfig {
+            statements: SemicolonMode::AsNeeded,
+            class_members: SemicolonMode::Off,
+            type_members: SemicolonMode::AsNeeded.into(),
+        };
+        let source = "type Keys<T> = { [K in keyof T]?: T[K]; /* ; } */ // tail\r\n};\r\nwork(); /* ; */\r\n(next)(); /* } */ other(); // tail";
+        let expected = "type Keys<T> = { [K in keyof T]?: T[K] /* ; } */ // tail\r\n}\r\nwork() /* ; */\r\n;(next)(); /* } */ other() // tail";
+        TOKEN_PARSER_RUNS.set(0);
+        assert_eq!(format_semicolons("sample.ts", source, config), expected);
+        assert_eq!(TOKEN_PARSER_RUNS.get(), 0);
+    }
+
+    #[test]
+    fn places_mapped_type_semicolons_before_line_comments_with_trailing_spaces() {
+        let config = |mode: SemicolonMode| SemicolonConfig {
+            statements: SemicolonMode::Off,
+            class_members: SemicolonMode::Off,
+            type_members: mode.into(),
+        };
+        for tail in [
+            "// note  \n",
+            "/* before */ // ,\t\r\n",
+            "// ;\u{a0}\n // tail  \n",
+            "// note \u{2028}/* after */",
+        ] {
+            let without = format!("type M<T> = {{ [K in keyof T]: T[K] {tail} }}");
+            let with = format!("type M<T> = {{ [K in keyof T]: T[K]; {tail} }}");
+            let add = config(SemicolonMode::Always);
+            let remove = config(SemicolonMode::AsNeeded);
+            assert_eq!(format_semicolons("sample.ts", &without, add), with);
+            assert_eq!(format_semicolons("sample.ts", &with, remove), without);
+        }
+    }
+
+    #[test]
+    fn retains_guards_after_comments_and_non_space_whitespace() {
+        for (gap, expected) in [
+            ("/* guard */", "/* guard */;   (next)()"),
+            ("\u{a0}", ";(next)()"),
+            ("\u{b}", ";(next)()"),
+        ] {
+            let source = format!("const x = value()\n{gap};   (next)();");
+            assert_eq!(
+                format_file_with("sample.ts", &source, FormatConfig::default()),
+                format!("const x = value()\n\n{expected}"),
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_an_empty_statement_after_a_terminator_and_script_whitespace() {
+        for (source, expected) in [
+            ("foo();\n;(bar)();", "foo();\n\n;\n\n(bar)()"),
+            (
+                "foo(); // comment  \n // again;\n ;(bar)();",
+                "foo(); // comment  \n // again;\n ;\n\n (bar)()",
+            ),
+            (
+                "'use strict' /*x*/\u{feff}\n\u{feff}; /a/.test(t);\ntype U=A|B;",
+                "'use strict' /*x*/\n\n;/a/.test(t)\n\ntype U=A | B",
+            ),
+            (
+                "'use strict';\n;\n'other' /*x*/\u{feff}\n\u{feff}; [x].map(f);\ntype U=A|B;",
+                "'use strict';\n;\n'other' /*x*/\n\n;[x].map(f)\n\ntype U=A | B",
+            ),
+            (
+                "if(ok)foo()\n;[one].map(f);",
+                "if(ok)foo();\n\n[one].map(f)",
+            ),
+            (
+                "foo(); // comment\n/*multi*/\u{feff}\n ;(bar)();",
+                "foo(); // comment\n/*multi*/\u{feff}\n ;\n\n (bar)()",
+            ),
+        ] {
+            for verify_ast in [true, false] {
+                let config = FormatConfig {
+                    verify_ast,
+                    ..FormatConfig::default()
+                };
+                let output = format_file_with("empty.ts", source, config.clone());
+                assert_eq!(output, expected);
+                assert_eq!(format_file_with("empty.ts", &output, config), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn settles_spacing_exposed_by_removing_a_semicolon() {
+        let file = Path::new("spacing.ts");
+        for verify_ast in [true, false] {
+            let config = resolve_config(FormatConfig {
+                verify_ast,
+                ..FormatConfig::default()
+            })
+            .unwrap();
+            for (source, expected) in [
+                ("go() \t;value=1;", "go()\n\nvalue=1"),
+                ("go() \t;", "go() \t"),
+                ("\u{feff}go() ;\r\nnext();", "\u{feff}go()\r\nnext()"),
+                (
+                    "go()\n   ; // @ts-ignore\nlet x=1;",
+                    "go()\n\n    // @ts-ignore\n    let x=1",
+                ),
+                (
+                    "go(); // @ts-expect-error\n[x].map(f);",
+                    "go() // @ts-expect-error\n;[x].map(f)",
+                ),
+                (
+                    "class A{foo=0//;\u{2028};[x](){} }",
+                    "class A{\n  foo=0//;\n\n  ;[x](){}\n}",
+                ),
+            ] {
+                let output = format_text(file, source, &config).unwrap().unwrap();
+                assert_eq!(output, expected);
+                assert_eq!(format_text(file, &output, &config).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn separates_v8_intrinsics_but_keeps_remainder_expressions() {
+        for verify_ast in [true, false] {
+            let config = resolve_config(FormatConfig {
+                verify_ast,
+                ..FormatConfig::default()
+            })
+            .unwrap();
+            for name in ["native.js", "native.ts", "native.tsx"] {
+                let file = Path::new(name);
+                for (source, expected) in [
+                    ("go(); %Foo(x);", "go()\n\n;%Foo(x)"),
+                    ("const a=1; % foo();", "const a=1\n\n;% foo()"),
+                    ("const z = a\n%foo();", "const z = a\n%foo()"),
+                ] {
+                    let output = format_text(file, source, &config).unwrap().unwrap();
+                    assert_eq!(output, expected);
+                    assert_eq!(format_text(file, &output, &config).unwrap(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_only_movable_guards_with_their_expression_after_comments() {
+        for (source, expected) in [
+            (
+                "foo()\n;\u{feff}/*guard*/[item].map(fn);",
+                "foo()\n/*guard*/;[item].map(fn)",
+            ),
+            (
+                "foo() // note  \n;\u{feff}\n(x)();",
+                "foo() // note  \n;(x)()",
+            ),
+            (
+                "if (a) foo()/*x*/\n;\u{feff}[item].map(fn);",
+                "if (a) foo()/*x*/\n;\n\n[item].map(fn)",
+            ),
+        ] {
+            let config = FormatConfig::default();
+            let output = format_file_with("guard.ts", source, config.clone());
+            assert_eq!(output, expected);
+            assert_eq!(format_file_with("guard.ts", &output, config), expected);
+        }
+    }
+
+    #[test]
+    fn does_not_duplicate_breaks_around_an_internal_bom_between_comments() {
+        let mut config = FormatConfig::default();
+        // One layout pass must preserve the gap. Repeating a broken pass
+        // inside union layout would double the number of breaks each time.
+        config.rules.union_layout = UnionLayoutMode::Off;
+        for gap in ["\n\u{feff}", "\u{feff}\n"] {
+            let source = format!("function f(){{ foo()\n\n/* ; */{gap}// z\ntype P=A|B }}");
+            assert_eq!(
+                format_file_with("guard.ts", &source, config.clone()),
+                source
+            );
+        }
+    }
+
+    #[test]
     fn preserves_nested_guard_indentation_across_statement_spacing_passes() {
         let source = "function update() {\n        const node = value()\n        ;   (node as Mutable<Node>).value = 1;\n        return node;\n}";
         let output = format_file_with("sample.ts", source, FormatConfig::default());
@@ -6796,6 +7548,34 @@ mod tests {
             let output = format_trailing(source, TrailingCommaMode::Always);
             assert_eq!(output, expected);
             assert_eq!(format_trailing(&output, TrailingCommaMode::Always), output);
+        }
+    }
+
+    #[test]
+    fn call_commas_use_the_argument_list_after_grouping_and_type_arguments() {
+        for callee in [
+            "((make(arg)))",
+            "(\n  make(arg)\n)",
+            "(make(arg))<() => void>",
+            "(make(arg))?.<Box<() => T>>",
+            "new (make(arg))<() => void>",
+        ] {
+            let source = format!("{callee}(\n  value\n);");
+            let expected = format!("{callee}(\n  value,\n);");
+            assert_eq!(
+                format_trailing(&source, TrailingCommaMode::Always),
+                expected
+            );
+            assert_eq!(
+                format_trailing(&expected, TrailingCommaMode::Always),
+                expected
+            );
+            assert_eq!(format_trailing(&expected, TrailingCommaMode::Never), source);
+            let attached = format!("{callee}((\n  value\n));");
+            assert_eq!(
+                format_trailing(&attached, TrailingCommaMode::Always),
+                attached
+            );
         }
     }
 
@@ -7626,6 +8406,7 @@ mod tests {
             ..FormatConfig::default()
         })
         .unwrap();
+        REWRITE_PARSER_RUNS.set(0);
         TOKEN_PARSER_RUNS.set(0);
 
         let output = format_text(
@@ -7637,7 +8418,85 @@ mod tests {
         .unwrap();
 
         assert_eq!(output, "const value = 'double';");
-        assert_eq!(TOKEN_PARSER_RUNS.get(), 1);
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 1);
+        assert_eq!(TOKEN_PARSER_RUNS.get(), 0);
+    }
+
+    #[test]
+    fn reuses_quote_spans_and_reparses_escapes_before_directives() {
+        let config = resolve_config(FormatConfig::default()).unwrap();
+        for (source, expected, parses) in [
+            (
+                "import \"one\"\nimport \"two\"",
+                "import 'one'\nimport 'two'",
+                1,
+            ),
+            // The escape moves within a single line of the same string.
+            (r#"import "a\\'b\\\"c""#, r#"import 'a\\\'b\\"c'"#, 1),
+            // The string keeps its length but the line break moves.
+            ("import \"a'\\\nb\\\"c\"", "import 'a\\'\\\nb\"c'", 1),
+            // The first import grows by one byte and the second shrinks by one.
+            (
+                "import \"don't\"\nimport \"a\\\"b\"",
+                "import 'don\\'t'\nimport 'a\"b'",
+                1,
+            ),
+            (r#""use 'client'""#, r"'use \'client\''", 2),
+            (r#""a'b\"c""#, r#"'a\'b"c'"#, 2),
+        ] {
+            REWRITE_PARSER_RUNS.set(0);
+            let output = format_text(Path::new("sample.ts"), source, &config).unwrap();
+            assert_eq!(output.as_deref(), Some(expected));
+            assert_eq!(REWRITE_PARSER_RUNS.get(), parses);
+        }
+    }
+
+    #[test]
+    fn mapped_quotes_match_fresh_positions_and_preserve_verification() {
+        use oxc_ast_visit::Visit;
+        use oxc_span::Span;
+
+        struct Positions(Vec<Span>);
+        impl Visit<'_> for Positions {
+            fn visit_span(&mut self, span: &Span) {
+                self.0.push(*span);
+            }
+        }
+
+        let file = Path::new("sample.tsx");
+        let source_type = crate::document::script_source_type(file).unwrap();
+        let source = r#"import "don't" /* after */
+const node = <Box x="a" y={"can't"}>{call("a\"b", /* c */ "𐐷")}</Box>
+type T = "won't" | { y: "a\"b"; z: "end"; }"#;
+        let arena = Allocator::default();
+        let mut original = super::parse_tokens(&arena, source, source_type).unwrap();
+        let mut quotes = super::quote_style::rewrite(source, &original.program, QuoteStyle::Single)
+            .unwrap()
+            .unwrap();
+        assert!(quotes.apply_to(&mut original));
+        assert_eq!(original.program.source_text, source);
+        assert_ne!(original.source(), source);
+
+        let fresh = super::parse_tokens(&arena, original.source(), source_type).unwrap();
+        assert!(original.program.content_eq(&fresh.program));
+        let mut old = Positions(Vec::new());
+        old.visit_program(&original.program);
+        let mut new = Positions(Vec::new());
+        new.visit_program(&fresh.program);
+        assert_eq!(old.0, new.0);
+        assert_eq!(original.program.comments, fresh.program.comments);
+        assert_eq!(original.tokens.len(), fresh.tokens.len());
+        for (a, b) in original.tokens.iter().zip(&fresh.tokens) {
+            assert_eq!(a.span(), b.span());
+            assert_eq!(a.kind(), b.kind());
+        }
+
+        let config = resolve_config(FormatConfig::default()).unwrap();
+        super::OUTPUT_PARSE_REUSE.set(0);
+        super::corrupt_next_rewrite_for_test();
+        let error = format_text(file, r#"const title = "don't""#, &config).unwrap_err();
+        assert_eq!(error.code(), "VERIFICATION_ERROR");
+        assert_eq!(super::OUTPUT_PARSE_REUSE.get(), 0);
     }
 
     #[test]
@@ -7679,7 +8538,7 @@ mod tests {
             ..FormatConfig::default()
         })
         .unwrap();
-        TOKEN_PARSER_RUNS.set(0);
+        REWRITE_PARSER_RUNS.set(0);
 
         format_text(
             Path::new("sample.ts"),
@@ -7688,7 +8547,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(TOKEN_PARSER_RUNS.get(), 1);
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 1);
     }
 
     #[test]
@@ -7707,7 +8566,7 @@ mod tests {
             ..FormatConfig::default()
         })
         .unwrap();
-        TOKEN_PARSER_RUNS.set(0);
+        REWRITE_PARSER_RUNS.set(0);
 
         format_text(
             Path::new("sample.ts"),
@@ -7716,7 +8575,106 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(TOKEN_PARSER_RUNS.get(), 2);
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 2);
+    }
+
+    #[test]
+    fn shares_line_breaks_across_rules_for_the_same_source() {
+        let config = resolve_config(FormatConfig {
+            rules: RulesConfig {
+                trailing_commas: TrailingCommaMode::Always,
+                ..RulesConfig::default()
+            },
+            ..FormatConfig::default()
+        })
+        .unwrap();
+        let source = "import { x } from 'm'\n\ntype T = {\n  one: T;\n}\n\nconst value = make(1)\n";
+        LINE_BREAK_INDEX_BUILDS.set(0);
+        let output = format_text(Path::new("sample.ts"), source, &config).unwrap();
+        assert_eq!(output, None);
+        assert_eq!(LINE_BREAK_INDEX_BUILDS.get(), 1);
+    }
+
+    #[test]
+    fn reuses_terminator_positions_and_reparses_ambiguous_gaps_without_tokens() {
+        let config = resolve_config(FormatConfig::default()).unwrap();
+        for (source, expected, parses) in [
+            (
+                "import{one,two}from'package';\nconst value=1;\n",
+                "import { one, two } from 'package'\n\nconst value=1\n",
+                1,
+            ),
+            (
+                "const a={x:1};const b={y:2};",
+                "const a={ x:1 }\nconst b={ y:2 }",
+                1,
+            ),
+            (
+                "const s = 'x;y;';\ncall(1,2,);",
+                "const s = 'x;y;'\n\ncall(1,2)",
+                1,
+            ),
+            (
+                "import{one,two}from'package';\nconst value=1; // keep\n",
+                "import { one, two } from 'package'\n\nconst value=1 // keep\n",
+                1,
+            ),
+            (
+                "import{one,two}from'package';\nconst value=1; /* keep */\n",
+                "import { one, two } from 'package'\n\nconst value=1 /* keep */\n",
+                2,
+            ),
+            (
+                "const value={id:1}\n;[item].map(fn);",
+                "const value={ id:1 }\n\n;[item].map(fn)",
+                1,
+            ),
+            (
+                "const value={id:1};\n[item].map(fn);",
+                "const value={ id:1 }\n\n;[item].map(fn)",
+                2,
+            ),
+            (
+                "let x=1;\nclass C {x=1; [k]=2;}",
+                "let x=1\n\nclass C {\n  x=1\n  ;[k]=2\n}",
+                2,
+            ),
+        ] {
+            REWRITE_PARSER_RUNS.set(0);
+            TOKEN_PARSER_RUNS.set(0);
+            let output = format_text(Path::new("sample.ts"), source, &config)
+                .unwrap()
+                .unwrap();
+            assert_eq!(output, expected, "{source:?}");
+            assert_eq!(REWRITE_PARSER_RUNS.get(), parses, "{source:?}");
+            assert_eq!(TOKEN_PARSER_RUNS.get(), 1);
+            assert!(
+                format_text(Path::new("sample.ts"), &output, &config)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_an_existing_multiline_import_comma_without_an_extra_parse() {
+        let config = resolve_config(FormatConfig {
+            line_width: 12,
+            rules: RulesConfig {
+                trailing_commas: TrailingCommaMode::Always,
+                ..RulesConfig::default()
+            },
+            ..FormatConfig::default()
+        })
+        .unwrap();
+        let source = "import {\n  alpha,\n  beta,\n} from 'pkg'\n";
+        REWRITE_PARSER_RUNS.set(0);
+        assert!(
+            format_text(Path::new("sample.ts"), source, &config)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 1);
     }
 
     #[test]
@@ -7730,7 +8688,7 @@ mod tests {
             ..FormatConfig::default()
         })
         .unwrap();
-        TOKEN_PARSER_RUNS.set(0);
+        REWRITE_PARSER_RUNS.set(0);
 
         let output = format_text(
             Path::new("sample.ts"),
@@ -7744,7 +8702,78 @@ mod tests {
             output,
             "import { one, two } from 'package'\n\nconst value=1\n"
         );
-        assert_eq!(TOKEN_PARSER_RUNS.get(), 2);
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 2);
+    }
+
+    #[test]
+    fn verifies_a_collapsed_union_before_dropping_its_parse() {
+        let config = resolve_config(FormatConfig::default()).unwrap();
+        let file = Path::new("sample.ts");
+        let expected = "type Colour = Red | Green | Blue";
+        for source in [
+            "type Colour =\n  | Red\n  | Green\n  | Blue",
+            "type Colour = Red | Green | Blue;",
+        ] {
+            REWRITE_PARSER_RUNS.set(0);
+            TOKEN_PARSER_RUNS.set(0);
+            super::OUTPUT_PARSE_REUSE.set(0);
+            let output = format_text(file, source, &config).unwrap();
+            assert_eq!(output.as_deref(), Some(expected));
+            assert_eq!(REWRITE_PARSER_RUNS.get(), 2);
+            assert_eq!(TOKEN_PARSER_RUNS.get(), 2);
+            assert_eq!(super::OUTPUT_PARSE_REUSE.get(), 1);
+        }
+        assert!(format_text(file, expected, &config).unwrap().is_none());
+    }
+
+    #[test]
+    fn skips_only_a_matching_expansion_across_alias_gaps() {
+        let narrow = resolve_config(FormatConfig {
+            line_width: 20,
+            ..FormatConfig::default()
+        })
+        .unwrap();
+        let wide = resolve_config(FormatConfig::default()).unwrap();
+        let file = Path::new("sample.ts");
+        for newline in ["\n", "\r\n"] {
+            let source = "type Colour =\n  | Red\n  | Green\n  | Blue\n\ntype Shade = X"
+                .replace('\n', newline);
+            REWRITE_PARSER_RUNS.set(0);
+            assert!(format_text(file, &source, &narrow).unwrap().is_none());
+            assert_eq!(REWRITE_PARSER_RUNS.get(), 2);
+
+            let misaligned = source.replace("  |", " |");
+            let aligned = format_text(file, &misaligned, &narrow).unwrap();
+            assert_eq!(aligned.as_deref(), Some(source.as_str()));
+
+            let collapsed = format_text(file, &source, &wide).unwrap();
+            let expected = format!("type Colour = Red | Green | Blue{newline}type Shade = X");
+            assert_eq!(collapsed, Some(expected));
+        }
+    }
+
+    #[test]
+    fn reuses_the_flat_union_and_skips_an_identical_expansion() {
+        let config = resolve_config(FormatConfig {
+            rules: RulesConfig {
+                union_layout: UnionLayoutMode::Always,
+                ..RulesConfig::default()
+            },
+            ..FormatConfig::default()
+        })
+        .unwrap();
+        let file = Path::new("sample.ts");
+        let source = "type Either = Red | Green | Blue";
+        let expanded = "type Either =\n  | Red\n  | Green\n  | Blue";
+
+        REWRITE_PARSER_RUNS.set(0);
+        let output = format_text(file, source, &config).unwrap();
+        assert_eq!(output.as_deref(), Some(expanded));
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 2);
+
+        REWRITE_PARSER_RUNS.set(0);
+        assert!(format_text(file, expanded, &config).unwrap().is_none());
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 2);
     }
 
     #[test]
@@ -7761,16 +8790,29 @@ mod tests {
         .unwrap();
         let source =
             "import data from 'x' with { // intro\ntype: 'json', };\n\ntype Choice = A | B;\n";
-        TOKEN_PARSER_RUNS.set(0);
+        REWRITE_PARSER_RUNS.set(0);
 
         let output = format_text(Path::new("sample.ts"), source, &config).unwrap();
 
         assert!(output.is_none());
-        assert_eq!(TOKEN_PARSER_RUNS.get(), 2);
+        assert_eq!(REWRITE_PARSER_RUNS.get(), 2);
     }
 
     #[test]
-    fn trailing_comma_indexes_stay_linear_for_nested_calls() {
+    fn removes_call_commas_around_comments_without_scanning_for_opening_parentheses() {
+        PARENTHESIS_PREFIX_SCANS.set(0);
+        assert_eq!(
+            format_trailing(
+                "call(new Box((value), /*tail*/), /*outer*/);",
+                TrailingCommaMode::Never,
+            ),
+            "call(new Box((value) /*tail*/) /*outer*/);"
+        );
+        assert_eq!(PARENTHESIS_PREFIX_SCANS.get(), 0);
+    }
+
+    #[test]
+    fn trailing_comma_lookups_stay_linear_for_nested_calls() {
         let depth = 64;
         let mut source = "call(\n".repeat(depth);
         source.push_str("value");
@@ -7779,14 +8821,42 @@ mod tests {
 
         LINE_BREAK_INDEX_BUILDS.set(0);
         LINE_BREAK_QUERIES.set(0);
-        PARENTHESIS_INDEX_BUILDS.set(0);
+        PARENTHESIS_PREFIX_SCANS.set(0);
         PARENTHESIS_LOOKUPS.set(0);
         format_trailing(&source, TrailingCommaMode::Always);
 
         assert_eq!(LINE_BREAK_INDEX_BUILDS.get(), 1);
-        assert!(LINE_BREAK_QUERIES.get() <= depth * 3);
-        assert_eq!(PARENTHESIS_INDEX_BUILDS.get(), 1);
+        assert_eq!(LINE_BREAK_QUERIES.get(), depth);
+        assert_eq!(PARENTHESIS_PREFIX_SCANS.get(), depth);
         assert_eq!(PARENTHESIS_LOOKUPS.get(), depth);
+    }
+
+    #[test]
+    fn trailing_comma_lookups_skip_the_callee_in_a_call_chain() {
+        let depth = 64;
+        let source = format!("call{};", "(value)".repeat(depth));
+        PARENTHESIS_PREFIX_SCANS.set(0);
+        assert_eq!(format_trailing(&source, TrailingCommaMode::Always), source);
+        assert_eq!(PARENTHESIS_PREFIX_SCANS.get(), depth);
+    }
+
+    #[test]
+    fn verifies_the_exact_final_text_even_after_reusing_a_parse() {
+        let config = resolve_config(FormatConfig::default()).unwrap();
+        let file = Path::new("sample.ts");
+        for (source, expected) in [
+            ("type T = A|B", "type T = A | B"),
+            ("const x = {value: 1}", "const x = { value: 1 }"),
+        ] {
+            super::OUTPUT_PARSE_REUSE.set(0);
+            let output = format_text(file, source, &config).unwrap().unwrap();
+            assert_eq!(output, expected);
+            assert_eq!(super::OUTPUT_PARSE_REUSE.get(), 1);
+            super::corrupt_next_rewrite_for_test();
+            let error = format_text(file, source, &config).unwrap_err();
+            assert_eq!(error.code(), "VERIFICATION_ERROR");
+            assert_eq!(super::OUTPUT_PARSE_REUSE.get(), 2);
+        }
     }
 
     #[test]
@@ -7803,6 +8873,7 @@ mod tests {
             &input.program,
             "import { changed } from 'pkg';",
             QuoteStyle::Off,
+            allocator.used_bytes(),
         )
         .unwrap_err();
         assert_eq!(error.code(), "VERIFICATION_ERROR");
@@ -7833,6 +8904,7 @@ mod tests {
             &parsed.program,
             canonical,
             QuoteStyle::Single,
+            allocator.used_bytes(),
         )
         .unwrap();
         let error = verify(
@@ -7842,6 +8914,7 @@ mod tests {
             &parsed.program,
             literal_escape,
             QuoteStyle::Single,
+            allocator.used_bytes(),
         )
         .unwrap_err();
         assert!(matches!(error, crate::FormatError::Verification { .. }));
@@ -7861,6 +8934,7 @@ mod tests {
             &input.program,
             r"'use \'client\''; const value = 'same';",
             QuoteStyle::Single,
+            allocator.used_bytes(),
         )
         .unwrap();
 
@@ -7874,6 +8948,7 @@ mod tests {
             &escaped_input.program,
             r"'use strict'; const value = 'same';",
             QuoteStyle::Single,
+            allocator.used_bytes(),
         )
         .unwrap_err();
         assert_eq!(error.code(), "VERIFICATION_ERROR");
@@ -7894,6 +8969,7 @@ mod tests {
             &input.program,
             r"'use strict'; const changed = 'same';",
             QuoteStyle::Single,
+            allocator.used_bytes(),
         )
         .unwrap_err();
 
@@ -7980,6 +9056,85 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn insertions_share_the_start_but_not_the_end_of_a_replacement() {
+        let edit = |start, end| super::Edit {
+            start,
+            end,
+            replacement: " ".into(),
+        };
+        for (start, end, conflicts) in [
+            (0, 2, false),
+            (1, 3, true),
+            (2, 2, true),
+            (3, 3, true),
+            (4, 4, false),
+            (4, 6, false),
+            (1, 6, true),
+        ] {
+            let a = edit(2, 4);
+            let b = edit(start, end);
+            assert_eq!(a.overlaps(&b), conflicts);
+            assert_eq!(b.overlaps(&a), conflicts);
+        }
+        assert!(edit(2, 2).overlaps(&edit(2, 2)));
+        assert!(!edit(2, 2).overlaps(&edit(3, 3)));
+    }
+
+    #[test]
+    fn packed_imports_do_not_rescan_the_whole_line_for_each_indent() {
+        let config = resolve_config(FormatConfig::default()).unwrap();
+        let mut source = String::new();
+        let mut expected = String::new();
+        for index in 0..512 {
+            write!(source, "import{{x{index}}}from'p{index}';").unwrap();
+            if index != 0 {
+                expected.push('\n');
+            }
+            write!(expected, "import {{ x{index} }} from 'p{index}'").unwrap();
+        }
+
+        RAW_INDENT_PREFIX_BYTES.set(0);
+        let output = format_text(Path::new("packed.ts"), &source, &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, expected);
+        let inspected = RAW_INDENT_PREFIX_BYTES.get();
+        assert!(inspected <= source.len() * 4, "inspected {inspected} bytes");
+    }
+
+    #[test]
+    fn packed_objects_and_types_do_not_rescan_prefixes_for_indentation() {
+        let config = resolve_config(FormatConfig::default()).unwrap();
+        for (declaration, separator) in [
+            ("type T#={x:1,y:2};", ""),
+            ("const t#={x:1,y:2};", ""),
+            ("const t#={x:1,y:2};", "\r\t"),
+        ] {
+            let mut source = String::new();
+            for index in 0..512 {
+                source.push_str(&declaration.replace('#', &index.to_string()));
+                source.push_str(separator);
+            }
+
+            LEADING_INDENT_PREFIX_BYTES.set(0);
+            let output = format_text(Path::new("packed.ts"), &source, &config)
+                .unwrap()
+                .unwrap();
+            assert!(output.contains("{\n  x:1,\n  y:2"));
+            let inspected = LEADING_INDENT_PREFIX_BYTES.get();
+            assert!(inspected <= source.len() * 4, "inspected {inspected} bytes");
+        }
+    }
+
+    #[test]
+    fn bare_cr_does_not_reset_the_base_indent_of_an_object() {
+        assert_eq!(
+            format(" \tconst x=1;\r    const c={ x:1, z:2 };"),
+            " \tconst x=1;\n\n \tconst c={\n \t  x:1,\n \t  z:2\n \t};"
+        );
     }
 
     #[test]
@@ -9381,6 +10536,39 @@ mod tests {
     }
 
     #[test]
+    fn keeps_an_inline_block_on_the_target_line_of_a_directive() {
+        for (source, expected) in [
+            (
+                "// @ts-expect-error\nfunction same(){ foo(); bar(); }",
+                "// @ts-expect-error\nfunction same(){ foo(); bar() }",
+            ),
+            (
+                "f(); // @ts-ignore\nif(x) { a(); return b(); }",
+                "f() // @ts-ignore\nif(x) { a(); return b() }",
+            ),
+            (
+                "; // @ts-ignore\n\u{2029}run();",
+                "; // @ts-ignore\n\nrun()",
+            ),
+            (
+                "; // @ts-ignore\n\u{2028}while(x) { x--; if (foo) { y(); return a + b; }}/*h*/end();",
+                "; // @ts-ignore\n\nwhile(x) {\n  x--\n\n  if (foo) {\n    y()\n\n    return a + b\n  }\n}\n\n/*h*/end()",
+            ),
+            (
+                "'use strict' // @ts-ignore\n; foo();\ntype U=A|B;",
+                "'use strict' // @ts-ignore\n; foo()\n\ntype U=A | B",
+            ),
+        ] {
+            let output = format_file_with("target.ts", source, FormatConfig::default());
+            assert_eq!(output, expected);
+            assert_eq!(
+                format_file_with("target.ts", &output, FormatConfig::default()),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn preserves_control_flow_typescript_directive_scope() {
         for directive in ["@ts-ignore", "@ts-expect-error"] {
             let source =
@@ -9817,6 +11005,19 @@ mod tests {
         assert_eq!(
             format("const before=1;import{value}from'pkg';const after=2;"),
             "const before=1;\n\nimport { value } from 'pkg';\n\nconst after=2;"
+        );
+    }
+
+    #[test]
+    fn propagates_nested_changes_to_direct_statements_after_a_directive_prologue() {
+        let source = r#"function same(){ "use strict"; f({ a:1, b:2 }); g(); }"#;
+        let expected =
+            "function same(){\n  'use strict'\n\n  f({\n    a:1,\n    b:2\n  })\n\n  g()\n}";
+        let output = format_file_with("sample.ts", source, FormatConfig::default());
+        assert_eq!(output, expected);
+        assert_eq!(
+            format_file_with("sample.ts", &output, FormatConfig::default()),
+            expected
         );
     }
 

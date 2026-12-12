@@ -8,7 +8,7 @@ use crate::FormatError;
 pub(crate) struct EmbeddedRegion {
     pub(crate) range: Range<usize>,
     pub(crate) source_type: SourceType,
-    pub(crate) label: String,
+    pub(crate) label: &'static str,
 }
 
 pub(crate) fn validate_regions(
@@ -46,7 +46,7 @@ mod tests {
                 .map(|range| EmbeddedRegion {
                     range,
                     source_type: oxc_span::SourceType::mjs(),
-                    label: "test".to_owned(),
+                    label: "test",
                 })
                 .collect::<Vec<_>>();
             assert_eq!(

@@ -261,6 +261,17 @@ fn preserves_trailing_comments_and_multiline_comment_text_with_comment_spacing_o
 }
 
 #[test]
+fn a_wrapped_export_puts_the_comma_before_trailing_comments() {
+    let mut config = isolated();
+    config.line_width = 1;
+    config.rules.trailing_commas = TrailingCommaMode::Always;
+    let source = "export { alpha, β as beta /* before , */ , // last\n /* end */\n} from 'pkg'";
+    let expected =
+        "export {\n  alpha,\n  β as beta, /* before , */ // last\n  /* end */\n} from 'pkg'";
+    assert_format("sample.ts", source, expected, &config);
+}
+
+#[test]
 fn trailing_comma_modes_follow_the_final_list_layout() {
     for (mode, flat, expanded) in [
         (

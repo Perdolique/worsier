@@ -60,6 +60,9 @@ fn format_embedded(
     config: &ResolvedConfig,
     regions: &[EmbeddedRegion],
 ) -> Result<Option<String>, FormatError> {
+    if regions.is_empty() {
+        return Ok(None);
+    }
     validate_regions(source, regions)?;
     let document_newline = rewriter::detect_newline(source, None);
     let mut formatted = Vec::with_capacity(regions.len());
@@ -68,13 +71,13 @@ fn format_embedded(
     for region in regions {
         let script = &source[region.range.clone()];
         let output = rewriter::format_script(
-            Path::new(&region.label),
+            Path::new(region.label),
             script,
             region.source_type,
             Some(document_newline),
             config,
         )
-        .map_err(|error| embedded_error(file_name, &region.label, error))?;
+        .map_err(|error| embedded_error(file_name, region.label, error))?;
         changed |= output.is_some();
         formatted.push(output);
     }
