@@ -1,6 +1,6 @@
 # Worsier benchmark results
 
-Snapshot generated at 2026-11-24T14:38:15.770Z from Worsier commit `c345e3fd8dbb7afb15cb4861a86df00eb7cd50ad`.
+Snapshot generated at 2026-12-12T18:45:18.350Z from Worsier commit `eb7479b9cf2c2aa832557de66320f2f47baef97c`.
 
 These numbers compare end-to-end CLI time on identical inputs. They do not claim equivalent formatting features or identical output between Worsier, Prettier, and Oxfmt.
 
@@ -19,18 +19,18 @@ Relative time normalizes each scenario to its fastest median (`1.00×`); higher 
 
 | Scenario | Formatter | Input | Median | Relative time | Min | Max | Stddev | Throughput | Peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Small TS stdin format | Worsier | 171 B | 28.05 ms | 1.00× | 27.47 ms | 29.55 ms | 0.69 ms | 0.01 MiB/s | 53.8 MiB |
-| Small TS stdin format | Prettier | 171 B | 63.82 ms | 2.28× | 62.96 ms | 68.47 ms | 1.54 ms | 0.00 MiB/s | 75.0 MiB |
-| Small TS stdin format | Oxfmt | 171 B | 36.09 ms | 1.29× | 34.86 ms | 41.72 ms | 2.51 ms | 0.00 MiB/s | 62.2 MiB |
-| TypeScript parser.ts stdin format | Worsier | 516.38 KiB | 72.75 ms | 1.67× | 70.58 ms | 80.42 ms | 2.91 ms | 6.93 MiB/s | 83.0 MiB |
-| TypeScript parser.ts stdin format | Prettier | 516.38 KiB | 412.05 ms | 9.43× | 400.53 ms | 435.54 ms | 9.66 ms | 1.22 MiB/s | 239.4 MiB |
-| TypeScript parser.ts stdin format | Oxfmt | 516.38 KiB | 43.68 ms | 1.00× | 42.69 ms | 45.15 ms | 0.86 ms | 11.55 MiB/s | 69.7 MiB |
-| Outline project write | Worsier | 9.12 MiB | 241.03 ms | 1.58× | 230.97 ms | 285.77 ms | 16.06 ms | 37.84 MiB/s | 97.5 MiB |
-| Outline project write | Prettier | 9.12 MiB | 8.21 s | 53.73× | 7.79 s | 9.44 s | 447.09 ms | 1.11 MiB/s | 479.0 MiB |
-| Outline project write | Oxfmt | 9.12 MiB | 152.84 ms | 1.00× | 149.63 ms | 163.68 ms | 5.22 ms | 59.68 MiB/s | 108.1 MiB |
-| Outline project check on canonical output | Worsier | 9.09 MiB | 124.86 ms | 1.39× | 119.94 ms | 183.02 ms | 17.76 ms | 72.79 MiB/s | 79.1 MiB |
-| Outline project check on canonical output | Prettier | 8.84 MiB | 7.46 s | 82.83× | 7.29 s | 8.35 s | 356.99 ms | 1.18 MiB/s | 467.0 MiB |
-| Outline project check on canonical output | Oxfmt | 8.84 MiB | 90.10 ms | 1.00× | 86.72 ms | 97.16 ms | 3.20 ms | 98.11 MiB/s | 108.6 MiB |
+| Small TS stdin format | Worsier | 171 B | 32.62 ms | 1.00× | 31.75 ms | 36.73 ms | 1.38 ms | 0.00 MiB/s | 53.7 MiB |
+| Small TS stdin format | Prettier | 171 B | 75.21 ms | 2.31× | 71.64 ms | 82.30 ms | 2.84 ms | 0.00 MiB/s | 76.3 MiB |
+| Small TS stdin format | Oxfmt | 171 B | 44.32 ms | 1.36× | 40.35 ms | 155.96 ms | 33.40 ms | 0.00 MiB/s | 62.6 MiB |
+| TypeScript parser.ts stdin format | Worsier | 516.38 KiB | 52.71 ms | 1.02× | 49.61 ms | 93.25 ms | 13.07 ms | 9.57 MiB/s | 70.0 MiB |
+| TypeScript parser.ts stdin format | Prettier | 516.38 KiB | 460.79 ms | 8.94× | 432.63 ms | 502.87 ms | 19.72 ms | 1.09 MiB/s | 239.0 MiB |
+| TypeScript parser.ts stdin format | Oxfmt | 516.38 KiB | 51.56 ms | 1.00× | 50.03 ms | 55.98 ms | 1.76 ms | 9.78 MiB/s | 70.8 MiB |
+| Outline project write | Worsier | 9.12 MiB | 238.50 ms | 1.36× | 214.52 ms | 413.85 ms | 65.57 ms | 38.24 MiB/s | 74.5 MiB |
+| Outline project write | Prettier | 9.12 MiB | 8.35 s | 47.61× | 8.20 s | 9.01 s | 289.93 ms | 1.09 MiB/s | 450.8 MiB |
+| Outline project write | Oxfmt | 9.12 MiB | 175.33 ms | 1.00× | 147.58 ms | 241.01 ms | 26.99 ms | 52.02 MiB/s | 109.6 MiB |
+| Outline project check on canonical output | Worsier | 9.09 MiB | 113.32 ms | 1.30× | 102.88 ms | 126.26 ms | 6.89 ms | 80.21 MiB/s | 73.8 MiB |
+| Outline project check on canonical output | Prettier | 8.84 MiB | 7.85 s | 90.12× | 7.71 s | 8.25 s | 189.76 ms | 1.13 MiB/s | 417.2 MiB |
+| Outline project check on canonical output | Oxfmt | 8.84 MiB | 87.15 ms | 1.00× | 83.16 ms | 96.61 ms | 3.52 ms | 101.43 MiB/s | 108.5 MiB |
 
 ## Fixtures and validation
 
@@ -72,21 +72,21 @@ Criterion measures parser, rewriting, and AST verification entry points without 
 
 | Measurement | Input | Median estimate | Throughput |
 | --- | --- | ---: | ---: |
-| `format_no_verify_default` | 1 MiB | 48.61 ms | 20.57 MiB/s |
-| `format_no_verify_default` | 50 KiB | 2.06 ms | 23.74 MiB/s |
-| `format_no_verify_default` | 512 B | 0.02 ms | 23.92 MiB/s |
-| `format_no_verify_semicolons_off` | 1 MiB | 39.57 ms | 25.27 MiB/s |
-| `format_no_verify_semicolons_off` | 50 KiB | 1.71 ms | 28.60 MiB/s |
-| `format_no_verify_semicolons_off` | 512 B | 0.02 ms | 31.00 MiB/s |
-| `format_no_verify_trailing_commas_off` | 1 MiB | 43.73 ms | 22.87 MiB/s |
-| `format_no_verify_trailing_commas_off` | 50 KiB | 1.90 ms | 25.67 MiB/s |
-| `format_no_verify_trailing_commas_off` | 512 B | 0.02 ms | 25.32 MiB/s |
-| `parse_and_verify` | 1 MiB | 6.03 ms | 165.77 MiB/s |
-| `parse_and_verify` | 50 KiB | 0.30 ms | 160.75 MiB/s |
-| `parse_and_verify` | 512 B | 0.00 ms | 128.77 MiB/s |
-| `single_parse` | 1 MiB | 2.74 ms | 365.33 MiB/s |
-| `single_parse` | 50 KiB | 0.14 ms | 361.15 MiB/s |
-| `single_parse` | 512 B | 0.00 ms | 275.49 MiB/s |
+| `format_no_verify_default` | 1 MiB | 20.24 ms | 49.40 MiB/s |
+| `format_no_verify_default` | 50 KiB | 0.93 ms | 52.29 MiB/s |
+| `format_no_verify_default` | 512 B | 0.01 ms | 43.30 MiB/s |
+| `format_no_verify_semicolons_off` | 1 MiB | 17.10 ms | 58.48 MiB/s |
+| `format_no_verify_semicolons_off` | 50 KiB | 0.76 ms | 64.24 MiB/s |
+| `format_no_verify_semicolons_off` | 512 B | 0.01 ms | 55.05 MiB/s |
+| `format_no_verify_trailing_commas_off` | 1 MiB | 19.36 ms | 51.65 MiB/s |
+| `format_no_verify_trailing_commas_off` | 50 KiB | 0.93 ms | 52.28 MiB/s |
+| `format_no_verify_trailing_commas_off` | 512 B | 0.01 ms | 43.77 MiB/s |
+| `parse_and_verify` | 1 MiB | 6.05 ms | 165.34 MiB/s |
+| `parse_and_verify` | 50 KiB | 0.32 ms | 154.61 MiB/s |
+| `parse_and_verify` | 512 B | 0.00 ms | 125.65 MiB/s |
+| `single_parse` | 1 MiB | 2.81 ms | 356.18 MiB/s |
+| `single_parse` | 50 KiB | 0.14 ms | 346.09 MiB/s |
+| `single_parse` | 512 B | 0.00 ms | 268.80 MiB/s |
 
 ## Reproduce
 
