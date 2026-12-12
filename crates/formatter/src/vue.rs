@@ -37,13 +37,14 @@ struct OpeningTag<'a> {
     name: &'a str,
     end: usize,
     self_closing: bool,
-    attributes: Vec<Attribute<'a>>,
+    attributes: ScriptAttributes<'a>,
 }
 
-#[derive(Debug)]
-struct Attribute<'a> {
-    name: &'a str,
-    value: Option<&'a str>,
+#[derive(Debug, Default)]
+struct ScriptAttributes<'a> {
+    lang: Option<&'a str>,
+    src: bool,
+    setup: bool,
 }
 
 pub(crate) fn embedded_regions(source: &str) -> Result<Vec<EmbeddedRegion>, FormatError> {
@@ -71,7 +72,7 @@ pub(crate) fn embedded_regions(source: &str) -> Result<Vec<EmbeddedRegion>, Form
             continue;
         }
 
-        let tag = opening_tag(source, start)?;
+        let tag = opening_tag(source, start, true)?;
         if tag.self_closing {
             cursor = tag.end;
             continue;
@@ -79,13 +80,13 @@ pub(crate) fn embedded_regions(source: &str) -> Result<Vec<EmbeddedRegion>, Form
         let content_start = tag.end;
         let (content_end, block_end) = block_end(source, &tag, content_start)?;
         if tag.name.eq_ignore_ascii_case("script")
-            && !has_attribute(&tag.attributes, "src")
-            && let Some((source_type, lang)) = script_source_type(&tag.attributes)
+            && !tag.attributes.src
+            && let Some((source_type, label)) = script_metadata(&tag.attributes)
         {
             regions.push(EmbeddedRegion {
                 range: content_start..content_end,
                 source_type,
-                label: script_label(&tag.attributes, lang),
+                label,
             });
         }
         cursor = block_end;
@@ -112,13 +113,14 @@ fn raw_block_end(
     mut cursor: usize,
 ) -> Result<(usize, usize), FormatError> {
     let bytes = source.as_bytes();
-    while let Some(relative) = memchr(b'<', &bytes[cursor..]) {
-        let start = cursor + relative;
-        record_steps(relative + 1);
+    let content_start = cursor;
+    for relative in memmem::find_iter(&bytes[content_start..], b"</") {
+        let start = content_start + relative;
+        record_steps(start + 2 - cursor);
         if let Some(end) = closing_tag_end(source, start, name)? {
             return Ok((start, end));
         }
-        cursor = start + 1;
+        cursor = start + 2;
     }
     record_steps(bytes.len().saturating_sub(cursor));
     Err(parse_error(format!("unclosed top-level <{name}> block")))
@@ -127,12 +129,19 @@ fn raw_block_end(
 fn nested_template_end(source: &str, mut cursor: usize) -> Result<(usize, usize), FormatError> {
     let bytes = source.as_bytes();
     let mut depth = 1usize;
-    while let Some(relative) = memchr2(b'<', b'{', &bytes[cursor..]) {
-        let start = cursor + relative;
-        record_steps(relative + 1);
+    let interpolation_close = memmem::Finder::new(b"}}");
+    while cursor < bytes.len() {
+        let start = if matches!(bytes[cursor], b'<' | b'{') {
+            cursor
+        } else if let Some(relative) = memchr2(b'<', b'{', &bytes[cursor..]) {
+            cursor + relative
+        } else {
+            break;
+        };
+        record_steps(start - cursor + 1);
         if bytes[start] == b'{' {
             cursor = if bytes.get(start + 1) == Some(&b'{') {
-                interpolation_end(bytes, start)?
+                interpolation_end(bytes, start, &interpolation_close)?
             } else {
                 start + 1
             };
@@ -142,19 +151,23 @@ fn nested_template_end(source: &str, mut cursor: usize) -> Result<(usize, usize)
             cursor = comment_end(bytes, start)?;
             continue;
         }
-        if let Some(end) = closing_tag_end(source, start, "template")? {
-            depth -= 1;
-            if depth == 0 {
-                return Ok((start, end));
+        if bytes.get(start + 1) == Some(&b'/') {
+            if let Some(end) = closing_tag_end(source, start, "template")? {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((start, end));
+                }
+                cursor = end;
+            } else {
+                cursor = start + 2;
             }
-            cursor = end;
             continue;
         }
         if bytes
             .get(start + 1)
             .is_some_and(|byte| is_name_start(*byte))
         {
-            let nested = opening_tag(source, start)?;
+            let nested = opening_tag(source, start, false)?;
             if nested.name.eq_ignore_ascii_case("template") && !nested.self_closing {
                 depth += 1;
             }
@@ -178,9 +191,13 @@ fn nested_template_end(source: &str, mut cursor: usize) -> Result<(usize, usize)
     Err(parse_error("unclosed top-level <template> block"))
 }
 
-fn interpolation_end(bytes: &[u8], start: usize) -> Result<usize, FormatError> {
+fn interpolation_end(
+    bytes: &[u8],
+    start: usize,
+    close: &memmem::Finder<'_>,
+) -> Result<usize, FormatError> {
     let content_start = start + 2;
-    let relative = memmem::find(&bytes[content_start..], b"}}").ok_or_else(|| {
+    let relative = close.find(&bytes[content_start..]).ok_or_else(|| {
         record_steps(bytes.len().saturating_sub(start));
         parse_error(format!("unclosed Vue interpolation at byte {start}"))
     })?;
@@ -189,7 +206,7 @@ fn interpolation_end(bytes: &[u8], start: usize) -> Result<usize, FormatError> {
     Ok(end)
 }
 
-fn opening_tag(source: &str, start: usize) -> Result<OpeningTag<'_>, FormatError> {
+fn opening_tag(source: &str, start: usize, top_level: bool) -> Result<OpeningTag<'_>, FormatError> {
     let bytes = source.as_bytes();
     let mut cursor = start + 1;
     let name_start = cursor;
@@ -201,20 +218,12 @@ fn opening_tag(source: &str, start: usize) -> Result<OpeningTag<'_>, FormatError
     }
     record_steps(cursor - start);
     let name = &source[name_start..cursor];
-    let mut attributes = Vec::new();
-
-    loop {
+    let collect_attributes = top_level && name.eq_ignore_ascii_case("script");
+    let mut attributes = ScriptAttributes::default();
+    while bytes.get(cursor) != Some(&b'>') {
         skip_ascii_whitespace(bytes, &mut cursor);
         match bytes.get(cursor) {
-            Some(b'>') => {
-                record_steps(1);
-                return Ok(OpeningTag {
-                    name,
-                    end: cursor + 1,
-                    self_closing: false,
-                    attributes,
-                });
-            }
+            Some(b'>') => break,
             Some(b'/') => {
                 cursor += 1;
                 skip_ascii_whitespace(bytes, &mut cursor);
@@ -261,11 +270,24 @@ fn opening_tag(source: &str, start: usize) -> Result<OpeningTag<'_>, FormatError
             None
         };
         record_steps(cursor - attribute_start);
-        attributes.push(Attribute {
-            name: attribute_name,
-            value,
-        });
+        if collect_attributes {
+            if attributes.lang.is_none() && attribute_name.eq_ignore_ascii_case("lang") {
+                // A missing value is unsupported, just like an empty one.
+                attributes.lang = Some(value.unwrap_or_default());
+            } else if attribute_name.eq_ignore_ascii_case("src") {
+                attributes.src = true;
+            } else if attribute_name.eq_ignore_ascii_case("setup") {
+                attributes.setup = true;
+            }
+        }
     }
+    record_steps(1);
+    Ok(OpeningTag {
+        name,
+        end: cursor + 1,
+        self_closing: false,
+        attributes,
+    })
 }
 
 fn attribute_value<'a>(
@@ -312,16 +334,14 @@ fn closing_tag_end(
     if !bytes[start..].starts_with(b"</") {
         return Ok(None);
     }
-    let mut cursor = start + 2;
-    let name_start = cursor;
-    while bytes
-        .get(cursor)
-        .is_some_and(|byte| is_name_continue(*byte))
+    let mut cursor = start + 2 + expected_name.len();
+    if !bytes
+        .get(start + 2..cursor)
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected_name.as_bytes()))
+        || bytes
+            .get(cursor)
+            .is_some_and(|byte| is_name_continue(*byte))
     {
-        cursor += 1;
-    }
-    let name = &source[name_start..cursor];
-    if !name.eq_ignore_ascii_case(expected_name) {
         return Ok(None);
     }
     skip_ascii_whitespace(bytes, &mut cursor);
@@ -335,8 +355,10 @@ fn closing_tag_end(
 }
 
 fn comment_end(bytes: &[u8], start: usize) -> Result<usize, FormatError> {
+    static COMMENT_END: std::sync::LazyLock<memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memmem::Finder::new(b"-->"));
     let content_start = start + 4;
-    let relative = memmem::find(&bytes[content_start..], b"-->").ok_or_else(|| {
+    let relative = COMMENT_END.find(&bytes[content_start..]).ok_or_else(|| {
         record_steps(bytes.len().saturating_sub(start));
         parse_error(format!("unclosed HTML comment at byte {start}"))
     })?;
@@ -345,37 +367,32 @@ fn comment_end(bytes: &[u8], start: usize) -> Result<usize, FormatError> {
     Ok(end)
 }
 
-fn script_source_type<'a>(
-    attributes: &'a [Attribute<'a>],
-) -> Option<(SourceType, Option<&'a str>)> {
-    let lang = attributes
-        .iter()
-        .find(|attribute| attribute.name.eq_ignore_ascii_case("lang"))
-        .map(|attribute| attribute.value);
-    match lang {
-        None => Some((SourceType::mjs(), None)),
-        Some(Some("js")) => Some((SourceType::mjs(), Some("js"))),
-        Some(Some("jsx")) => Some((SourceType::jsx(), Some("jsx"))),
-        Some(Some("ts")) => Some((SourceType::ts(), Some("ts"))),
-        Some(Some("tsx")) => Some((SourceType::tsx(), Some("tsx"))),
-        Some(None | Some(_)) => None,
-    }
-}
-
-fn script_label(attributes: &[Attribute<'_>], lang: Option<&str>) -> String {
-    let setup = has_attribute(attributes, "setup");
-    match (setup, lang) {
-        (false, None) => "<script>".to_owned(),
-        (true, None) => "<script setup>".to_owned(),
-        (false, Some(lang)) => format!("<script lang=\"{lang}\">"),
-        (true, Some(lang)) => format!("<script setup lang=\"{lang}\">"),
-    }
-}
-
-fn has_attribute(attributes: &[Attribute<'_>], name: &str) -> bool {
-    attributes
-        .iter()
-        .any(|attribute| attribute.name.eq_ignore_ascii_case(name))
+fn script_metadata(attributes: &ScriptAttributes<'_>) -> Option<(SourceType, &'static str)> {
+    let (source_type, normal, setup) = match attributes.lang {
+        None => (SourceType::mjs(), "<script>", "<script setup>"),
+        Some("js") => (
+            SourceType::mjs(),
+            r#"<script lang="js">"#,
+            r#"<script setup lang="js">"#,
+        ),
+        Some("jsx") => (
+            SourceType::jsx(),
+            r#"<script lang="jsx">"#,
+            r#"<script setup lang="jsx">"#,
+        ),
+        Some("ts") => (
+            SourceType::ts(),
+            r#"<script lang="ts">"#,
+            r#"<script setup lang="ts">"#,
+        ),
+        Some("tsx") => (
+            SourceType::tsx(),
+            r#"<script lang="tsx">"#,
+            r#"<script setup lang="tsx">"#,
+        ),
+        Some(_) => return None,
+    };
+    Some((source_type, if attributes.setup { setup } else { normal }))
 }
 
 fn skip_ascii_whitespace(bytes: &[u8], cursor: &mut usize) {
@@ -408,7 +425,7 @@ mod tests {
         embedded_regions(source)
             .unwrap()
             .into_iter()
-            .map(|region| (region.label, source[region.range].to_owned()))
+            .map(|region| (region.label.to_owned(), source[region.range].to_owned()))
             .collect()
     }
 
@@ -433,6 +450,20 @@ mod tests {
                 ("<script setup lang=\"ts\">".to_owned(), "ts".to_owned()),
                 ("<script setup lang=\"tsx\">".to_owned(), "tsx".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn uses_the_first_language_and_recognises_src_anywhere_on_the_tag() {
+        let source = concat!(
+            "<script lang lang=ts>unsupported</script>",
+            "<script lang='' lang=js>unsupported</script>",
+            "<script data-src='local' LANG=ts lang=jsx SETUP>code</script>",
+            "<script setup lang=ts other='x' SRC>external</script>",
+        );
+        assert_eq!(
+            labels(source),
+            [(r#"<script setup lang="ts">"#.to_owned(), "code".to_owned())]
         );
     }
 
@@ -463,6 +494,22 @@ mod tests {
             labels(source),
             [("<script>".to_owned(), "real script".to_owned())]
         );
+    }
+
+    #[test]
+    fn closing_tags_match_whole_names_and_preserve_raw_contents() {
+        let source = concat!(
+            "<template>{{ value } + more }}</template-name></template>",
+            "<script>const text = '</script-x></script2>';</ScRiPt  >",
+        );
+        assert_eq!(
+            labels(source),
+            [(
+                "<script>".to_owned(),
+                "const text = '</script-x></script2>';".to_owned()
+            )]
+        );
+        assert!(embedded_regions("<script>bad</script/>").is_err());
     }
 
     #[test]

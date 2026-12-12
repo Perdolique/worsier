@@ -69,6 +69,14 @@ fn supports_strict_double_quotes() {
 }
 
 #[test]
+fn adjacent_quote_changes_keep_backslash_pairs_and_unicode() {
+    let double = r#"const value = "''\"\"λ\\'\\\"";"#;
+    let single = r#"const value = '\'\'""λ\\\'\\"';"#;
+    assert_format("run.ts", double, single, quote_config(QuoteStyle::Single));
+    assert_format("run.ts", single, double, quote_config(QuoteStyle::Double));
+}
+
+#[test]
 fn off_preserves_quotes_and_escapes_byte_for_byte() {
     let source = r#"const first="double";const second='single';const escaped="don\'t";"#;
     assert_format("sample.ts", source, source, quote_config(QuoteStyle::Off));

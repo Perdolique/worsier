@@ -1,10 +1,10 @@
 use super::{
     ClassBody, ClassElement, ClassMemberSpacingMode, Comment, CommentSpacing, ContentEq, Edit,
-    ExpandedLayout, FormatError, GetSpan, HashSet, Kind, LayoutIndents, LineBreakIndex,
+    ExpandedLayout, ExpansionCauses, FormatError, GetSpan, Kind, LayoutIndents, LineBreakIndex,
     ObjectLayout, ParentItem, Span, StatementList, SwitchLayout, Token,
     append_object_boundary_edit, boundary_is_inline, boundary_shares_directive_target_line,
-    brace_tokens, comments_in_span, first_token_in_span, source_slice, statement_syntax_span,
-    tokens_in_span,
+    brace_tokens, class_member_starts_hazardously, comments_in_span, source_slice,
+    statement_syntax_span, tokens_in_span,
 };
 
 #[derive(Debug)]
@@ -25,6 +25,7 @@ enum ClassMemberKind {
 
 #[derive(Debug)]
 pub(super) struct ClassLayout {
+    pub queued: ExpansionCauses,
     open: Span,
     close: Span,
     pub members: Vec<ClassMemberLayout>,
@@ -45,7 +46,7 @@ impl ClassLayout {
         source: &str,
         tokens: &[Token],
         lines: &LineBreakIndex,
-        directive_lines: &HashSet<u32>,
+        directive_lines: &[u32],
         body: &ClassBody<'_>,
         layout_parent: Option<ExpandedLayout>,
         parent_item: Option<ParentItem>,
@@ -60,18 +61,19 @@ impl ClassLayout {
                 // The parser can attach a leading ASI guard to the preceding field.
                 // Keep that guard with the next member so repeated formatting is stable.
                 let mut span = statement_syntax_span(source, tokens, member_span(member));
-                let gap = tokens_in_span(tokens, Span::new(previous_end, span.start));
-                if first_token_in_span(tokens, span)
-                    .is_some_and(|token| matches!(token.kind(), Kind::LBrack | Kind::Star))
-                    && let Some(guard) = gap.last().filter(|token| token.kind() == Kind::Semicolon)
+                let mut gap = boundary_tokens(source, tokens, previous_end, span.start);
+                if class_member_starts_hazardously(source, span)
+                    && let [rest @ .., guard] = gap
+                    && guard.kind() == Kind::Semicolon
                     && source_slice(source, Span::new(guard.end(), span.start)).is_ok_and(|gap| {
                         gap.chars().all(|character| matches!(character, ' ' | '\t'))
                     })
                 {
                     span.start = guard.start();
+                    gap = rest;
                 }
                 // Empty class elements are absent from the AST. Leave their semicolon tokens intact.
-                let boundary_start = boundary_after_tokens(tokens, previous_end, span.start);
+                let boundary_start = gap.last().map_or(previous_end, Token::end);
                 let boundary = Span::new(boundary_start, span.start);
                 previous_end = span.end;
                 ClassMemberLayout {
@@ -97,7 +99,9 @@ impl ClassLayout {
                 }
             })
             .collect::<Vec<_>>();
-        let closing_start = boundary_after_tokens(tokens, previous_end, close.start);
+        let closing_start = boundary_tokens(source, tokens, previous_end, close.start)
+            .last()
+            .map_or(previous_end, Token::end);
         let closing = Span::new(closing_start, close.start);
         let preserve_closing =
             boundary_shares_directive_target_line(source, closing, directive_lines, Some(lines));
@@ -110,6 +114,7 @@ impl ClassLayout {
                     )
             }) || (!preserve_closing && boundary_is_inline(source, closing)));
         Some(Self {
+            queued: ExpansionCauses::default(),
             open,
             close,
             members,
@@ -137,10 +142,15 @@ fn member_span(member: &ClassElement<'_>) -> Span {
     span
 }
 
-fn boundary_after_tokens(tokens: &[Token], start: u32, end: u32) -> u32 {
+fn boundary_tokens<'t>(source: &str, tokens: &'t [Token], start: u32, end: u32) -> &'t [Token] {
+    if source
+        .as_bytes()
+        .get(start as usize..end as usize)
+        .is_some_and(|gap| gap.iter().all(u8::is_ascii_whitespace))
+    {
+        return &[];
+    }
     tokens_in_span(tokens, Span::new(start, end))
-        .last()
-        .map_or(start, Token::end)
 }
 
 fn same_overload_family(previous: &ClassElement<'_>, next: &ClassElement<'_>) -> bool {
@@ -204,7 +214,7 @@ pub(super) fn append_edits(
                     ClassMemberSpacingMode::Separate => true,
                     ClassMemberSpacingMode::Compact | ClassMemberSpacingMode::Off => false,
                 };
-            let separator = newline.repeat(if blank { 2 } else { 1 });
+            let separator = super::line_separator(newline, blank);
             let indent =
                 indents.class_member_indent(source, lists, switches, objects, class_index, index);
             append_object_boundary_edit(
@@ -212,7 +222,7 @@ pub(super) fn append_edits(
                 comments,
                 comment_spacing,
                 boundary,
-                &separator,
+                separator,
                 &indent,
                 index
                     .checked_sub(1)

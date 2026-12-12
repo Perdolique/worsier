@@ -51,6 +51,30 @@ fn assert_format(file: &str, source: &str, expected: &str, config: &FormatConfig
 }
 
 #[test]
+fn a_nullable_type_keeps_its_first_variant_after_the_question_mark() {
+    let always = isolated(UnionLayoutMode::Always);
+    assert_format("a.ts", "type T = ?A|B;", "type T = ?A | B;", &always);
+    assert_format(
+        "a.ts",
+        "type T = ?\n// note\nA | B;",
+        "type T = ?\n// note\nA | B;",
+        &isolated(UnionLayoutMode::Auto),
+    );
+    assert_format(
+        "a.ts",
+        "type T = ?(A | B);",
+        "type T = ?(\n  | A\n  | B);",
+        &always,
+    );
+    assert_format(
+        "a.ts",
+        "type T = U extends X ? A | B : C;",
+        "type T = U extends X ?\n  | A\n  | B : C;",
+        &always,
+    );
+}
+
+#[test]
 fn supports_modes_and_the_inclusive_width_boundary() {
     let flat = "type Identifier = string | number";
     let expanded = "type Identifier =\n  | string\n  | number";
@@ -79,6 +103,95 @@ fn supports_modes_and_the_inclusive_width_boundary() {
         "type A = | string",
         "type A = | string",
         &isolated(UnionLayoutMode::Always),
+    );
+}
+
+#[test]
+fn counts_unicode_scalars_and_expands_parents_of_multiline_variants() {
+    let mut config = isolated(UnionLayoutMode::Auto);
+    let flat = "type T = '𐐷 | 😀' | '𐐷'";
+    let expanded = "type T =\n  | '𐐷 | 😀'\n  | '𐐷'";
+    config.line_width = 22;
+    assert_format("unicode.ts", flat, flat, &config);
+    assert_format("unicode.ts", expanded, flat, &config);
+    config.line_width = 21;
+    assert_format("unicode.ts", flat, expanded, &config);
+
+    config.line_width = 100;
+    assert_format(
+        "nested.ts",
+        "type T = Box<A // hi\n | B> | C",
+        "type T =\n  | Box<\n    | A // hi\n    | B>\n  | C",
+        &config,
+    );
+    config.line_width = 20;
+    assert_format(
+        "nested.ts",
+        "type T = ((A) | (B)) | C",
+        "type T =\n  | (\n    | (A)\n    | (B))\n  | C",
+        &config,
+    );
+}
+
+#[test]
+fn keeps_statement_spacing_before_the_guard_after_a_type_alias() {
+    let mut config = FormatConfig::default();
+    for mode in [UnionLayoutMode::Off, UnionLayoutMode::Auto] {
+        config.rules.union_layout = mode;
+        assert_format(
+            "guard.ts",
+            "type T = A | B\n;[x].map(f);",
+            "type T = A | B\n\n;[x].map(f)",
+            &config,
+        );
+        assert_format(
+            "guard.ts",
+            "type T = A | B // tail\n;[x].map(f);",
+            "type T = A | B // tail\n\n;[x].map(f)",
+            &config,
+        );
+    }
+    assert_format(
+        "guard.ts",
+        "type T = A | B;\n;[x].map(f);",
+        "type T = A | B;\n\n;\n\n[x].map(f)",
+        &config,
+    );
+    assert_format(
+        "guard.ts",
+        "type X=A|B; type Z=C\n// @ts-ignore\n;[x].map(f);",
+        "type X=A | B\n\ntype Z=C\n// @ts-ignore\n;[x].map(f)",
+        &config,
+    );
+    assert_format(
+        "guard.ts",
+        "type T = A|B; const k=1; // guarded\n[x].map(f);",
+        "type T = A | B\n\nconst k=1 // guarded\n\n;[x].map(f)",
+        &config,
+    );
+}
+
+#[test]
+fn keeps_leading_guards_after_a_directive_prologue() {
+    let mut config = FormatConfig::default();
+    for mode in [UnionLayoutMode::Off, UnionLayoutMode::Auto] {
+        config.rules.union_layout = mode;
+        assert_format(
+            "guard.ts",
+            "\"use strict\" // tail\n;[x].map(f);\ntype U=A|B;",
+            if mode == UnionLayoutMode::Off {
+                "'use strict' // tail\n\n;[x].map(f)\n\ntype U=A|B"
+            } else {
+                "'use strict' // tail\n\n;[x].map(f)\n\ntype U=A | B"
+            },
+            &config,
+        );
+    }
+    assert_format(
+        "guard.ts",
+        "'use strict' // x\u{feff}\u{2029};// guarded\n[x].map(f);\ntype U=A|B;",
+        "'use strict' // x\u{feff}\n// guarded\n\n;[x].map(f)\n\ntype U=A | B",
+        &config,
     );
 }
 

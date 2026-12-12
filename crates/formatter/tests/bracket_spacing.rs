@@ -61,6 +61,20 @@ fn defaults_cover_objects_arrays_patterns_and_types() {
 }
 
 #[test]
+fn preserves_non_horizontal_gaps_and_spaces_around_comments() {
+    let source =
+        "\u{feff}const x={\u{feff}\u{a0}key:[\t/* a */ value\t]\t};\r\nconst y={// b\r\n  x};";
+    let expected =
+        "\u{feff}const x={\u{feff}\u{a0}key:[/* a */ value] };\r\nconst y={ // b\r\n  x };";
+    assert_format(
+        "sample.ts",
+        source,
+        expected,
+        isolated(BracketSpacingMode::Always, BracketSpacingMode::Never),
+    );
+}
+
+#[test]
 fn handles_mapped_types_sparse_arrays_and_empty_module_lists() {
     let source =
         "type Flags<T>={[K in keyof T]:T[K]}\nconst holes=[ , , ]\nimport{ }from'pkg'\nexport{  }";

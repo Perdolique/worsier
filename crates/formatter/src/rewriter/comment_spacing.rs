@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use oxc_ast::ast::{
     Program, Statement, SwitchCase, TSTypeAssertion, TSTypeParameterDeclaration,
@@ -21,8 +21,6 @@ thread_local! {
 pub(super) struct CommentSpacing {
     enabled: bool,
     gaps: Vec<Gap>,
-    before: HashMap<u32, usize>,
-    after: HashMap<u32, usize>,
 }
 
 #[derive(Debug)]
@@ -34,8 +32,7 @@ struct Gap {
 struct Item {
     span: Span,
     kind: Option<Kind>,
-    start_line: usize,
-    end_line: usize,
+    lines_before: usize,
 }
 
 impl CommentSpacing {
@@ -47,19 +44,21 @@ impl CommentSpacing {
         if program.comments.is_empty() {
             return Ok(Self::default());
         }
+        let items = lexical_items(source, &program.comments, tokens)?;
+        let standalone = standalone_comments(&items);
+        let mut spacing = Self {
+            enabled: true,
+            ..Self::default()
+        };
+        if !standalone.contains(&true) {
+            return Ok(spacing);
+        }
         let mut edges = SyntaxEdges {
             tokens,
             ..SyntaxEdges::default()
         };
         edges.visit_program(program);
-        let items = lexical_items(source, &program.comments, tokens)?;
-        let standalone = standalone_comments(&items);
-
         let source_end = u32::try_from(source.len()).unwrap();
-        let mut spacing = Self {
-            enabled: true,
-            ..Self::default()
-        };
         let mut index = 0;
         while index < items.len() {
             if !standalone[index] {
@@ -69,7 +68,7 @@ impl CommentSpacing {
             let first = index;
             while index + 1 < items.len()
                 && standalone[index + 1]
-                && items[index + 1].start_line - items[index].end_line < 2
+                && items[index + 1].lines_before < 2
             {
                 index += 1;
             }
@@ -84,8 +83,12 @@ impl CommentSpacing {
                 items[last].span.end,
                 next.map_or(source_end, |item| item.span.start),
             );
-            let before_lines = line_breaks(source_slice(source, before)?);
-            let after_lines = line_breaks(source_slice(source, after)?);
+            let before_lines = items[first].lines_before;
+            let after_lines = if let Some(next) = next {
+                next.lines_before
+            } else {
+                line_breaks(source_slice(source, after)?)
+            };
             let attached = after_lines == 1 && next.is_some_and(|item| !is_closing(item, &edges));
             let at_start = previous.is_none_or(|item| is_opening(item, &edges))
                 || next.is_some_and(|item| edges.body_starts.contains(&item.span.start));
@@ -99,7 +102,7 @@ impl CommentSpacing {
             );
             for pair in items[first..=last].windows(2) {
                 let span = Span::new(pair[0].span.end, pair[1].span.start);
-                spacing.push(span, line_breaks(source_slice(source, span)?));
+                spacing.push(span, pair[1].lines_before);
             }
             spacing.push(after, after_lines);
             index += 1;
@@ -111,13 +114,19 @@ impl CommentSpacing {
         if self.gaps.last().is_some_and(|gap| gap.span == span) {
             return;
         }
-        self.before.insert(span.end, lines);
-        self.after.insert(span.start, lines);
+        debug_assert!(
+            self.gaps
+                .last()
+                .is_none_or(|gap| gap.span.end <= span.start)
+        );
         self.gaps.push(Gap { span, lines });
     }
 
     pub(super) fn before(&self, offset: u32) -> Option<usize> {
-        self.before.get(&offset).copied()
+        self.gaps
+            .binary_search_by_key(&offset, |gap| gap.span.end)
+            .ok()
+            .map(|index| self.gaps[index].lines)
     }
 
     pub(super) const fn enabled(&self) -> bool {
@@ -125,7 +134,10 @@ impl CommentSpacing {
     }
 
     pub(super) fn after(&self, offset: u32) -> Option<usize> {
-        self.after.get(&offset).copied()
+        self.gaps
+            .binary_search_by_key(&offset, |gap| gap.span.start)
+            .ok()
+            .map(|index| self.gaps[index].lines)
     }
 
     // Boundary renderers copy comment text verbatim and contain no other syntax except an
@@ -151,8 +163,9 @@ impl CommentSpacing {
             let start = cursor + offset;
             let end = start + text.len();
             if let Some(lines) = self.before(comment.span.start) {
-                let prefix = &formatted[..start];
-                let gap_start = prefix.trim_end_matches(char::is_whitespace).len();
+                // Whitespace at the end of the previous line comment is part of its text.
+                let gap = &formatted[cursor..start];
+                let gap_start = cursor + gap.trim_end_matches(super::is_script_space).len();
                 append_gap_edit(
                     &formatted,
                     Span::new(
@@ -167,7 +180,7 @@ impl CommentSpacing {
             if let Some(lines) = self.after(comment.span.end) {
                 let suffix = &formatted[end..];
                 let gap_end =
-                    formatted.len() - suffix.trim_start_matches(char::is_whitespace).len();
+                    formatted.len() - suffix.trim_start_matches(super::is_script_space).len();
                 append_gap_edit(
                     &formatted,
                     Span::new(u32::try_from(end).unwrap(), u32::try_from(gap_end).unwrap()),
@@ -196,51 +209,33 @@ impl CommentSpacing {
         if self.gaps.is_empty() {
             return Ok(());
         }
-        let mut additions = Vec::new();
+        let existing = edits.len();
         let mut index = 0;
         for gap in &self.gaps {
-            while index < edits.len() && edits[index].end <= gap.span.start {
+            while index < existing && edits[index].end <= gap.span.start {
                 index += 1;
             }
-            if edits
-                .get(index)
-                .is_some_and(|edit| edit.start < gap.span.end && edit.end > gap.span.start)
-            {
+            if index < existing && edits[index].start < gap.span.end {
                 continue;
             }
-            append_gap_edit(source, gap.span, gap.lines, newline, &mut additions)?;
+            append_gap_edit(source, gap.span, gap.lines, newline, edits)?;
         }
-        edits.extend(additions);
-        edits.sort_by_key(|edit| (edit.start, edit.end));
+        if edits.len() > existing {
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
         Ok(())
     }
 }
 
 fn standalone_comments(items: &[Item]) -> Vec<bool> {
     let mut standalone = vec![false; items.len()];
-    let mut previous_line = None;
+    // A chain of comments sharing a line with a token at either end is inline.
     for (index, item) in items.iter().enumerate() {
-        if item.kind.is_some() {
-            previous_line = Some(item.end_line);
-        } else {
-            let connected = index.checked_sub(1).filter(|previous| {
-                items[*previous].kind.is_none() && items[*previous].end_line == item.start_line
-            });
-            standalone[index] = previous_line != Some(item.start_line)
-                && connected.is_none_or(|previous| standalone[previous]);
-        }
+        standalone[index] =
+            item.kind.is_none() && (index == 0 || item.lines_before > 0 || standalone[index - 1]);
     }
-    let mut next_line = None;
-    for (index, item) in items.iter().enumerate().rev() {
-        if item.kind.is_some() {
-            next_line = Some(item.start_line);
-        } else {
-            let connected = items
-                .get(index + 1)
-                .is_some_and(|next| next.kind.is_none() && next.start_line == item.end_line);
-            standalone[index] &=
-                next_line != Some(item.end_line) && (!connected || standalone[index + 1]);
-        }
+    for (index, next) in items.iter().enumerate().skip(1).rev() {
+        standalone[index - 1] &= next.lines_before > 0 || standalone[index];
     }
     standalone
 }
@@ -261,7 +256,7 @@ fn append_gap_edit(
         edits.push(Edit {
             start: span.start,
             end: span.end,
-            replacement: format!("{}{indent}", newline.repeat(lines)),
+            replacement: format!("{}{indent}", newline.repeat(lines)).into(),
         });
     }
     Ok(())
@@ -272,58 +267,62 @@ fn lexical_items(
     comments: &[Comment],
     tokens: &[Token],
 ) -> Result<Vec<Item>, FormatError> {
-    let mut tokens = tokens
-        .iter()
-        .filter(|token| token.kind() != Kind::Eof)
-        .peekable();
-    let mut comments = comments.iter().peekable();
-    let mut items = Vec::new();
+    // Only the first and last tokens between comments can affect their spacing.
+    let mut items = Vec::with_capacity(comments.len() + tokens.len().min(2 * comments.len()));
+    let mut tokens = tokens;
     let mut cursor = 0;
-    let mut line = 0;
-    while tokens.peek().is_some() || comments.peek().is_some() {
-        let take_comment = comments.peek().is_some_and(|comment| {
-            tokens
-                .peek()
-                .is_none_or(|token| comment.span.start < token.start())
-        });
-        let (span, kind) = if take_comment {
-            (comments.next().unwrap().span, None)
-        } else {
-            let token = tokens.next().unwrap();
-            (token.span(), Some(token.kind()))
-        };
-        line += line_breaks(source_slice(source, Span::new(cursor, span.start))?);
-        let start_line = line;
-        line += line_breaks(source_slice(source, span)?);
+    for (index, comment) in comments.iter().enumerate() {
+        let mut previous = None;
+        while let [token, rest @ ..] = tokens
+            && token.start() < comment.span.start
+        {
+            previous = Some(token);
+            tokens = rest;
+        }
+        if let Some(token) = previous {
+            items.push(Item {
+                span: token.span(),
+                kind: Some(token.kind()),
+                lines_before: 0,
+            });
+            cursor = token.end();
+        }
         items.push(Item {
-            span,
-            kind,
-            start_line,
-            end_line: line,
+            span: comment.span,
+            kind: None,
+            lines_before: line_breaks(source_slice(source, Span::new(cursor, comment.span.start))?),
         });
-        cursor = span.end;
+        cursor = comment.span.end;
+        if let [token, rest @ ..] = tokens
+            && token.kind() != Kind::Eof
+            && comments
+                .get(index + 1)
+                .is_none_or(|next| token.start() < next.span.start)
+        {
+            tokens = rest;
+            items.push(Item {
+                span: token.span(),
+                kind: Some(token.kind()),
+                lines_before: line_breaks(source_slice(source, Span::new(cursor, token.start()))?),
+            });
+            cursor = token.end();
+        }
     }
     Ok(items)
 }
 
-fn line_breaks(text: &str) -> usize {
+pub(super) fn line_breaks(text: &str) -> usize {
     #[cfg(test)]
     SCANNED_BYTES.set(SCANNED_BYTES.get() + text.len());
-    let mut count = 0;
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
-            '\r' => {
-                count += 1;
-                if characters.peek() == Some(&'\n') {
-                    characters.next();
-                }
-            }
-            '\n' | '\u{2028}' | '\u{2029}' => count += 1,
-            _ => {}
-        }
-    }
-    count
+    let bytes = text.as_bytes();
+    // The UTF-8 line and paragraph separators start with E2 80. Count CRLF once.
+    memchr::memchr3_iter(b'\n', b'\r', 0xe2, bytes)
+        .filter(|&i| match bytes[i] {
+            b'\r' => true,
+            b'\n' => i == 0 || bytes[i - 1] != b'\r',
+            _ => matches!(bytes[i + 1..], [0x80, 0xa8 | 0xa9, ..]),
+        })
+        .count()
 }
 
 #[cfg(test)]
@@ -344,13 +343,16 @@ mod tests {
         let config = resolve_config(FormatConfig::default()).unwrap();
         SCANNED_BYTES.set(0);
         format_text(Path::new("sample.ts"), &source, &config).unwrap();
-        assert!(SCANNED_BYTES.get() > source.len());
-        assert!(
-            SCANNED_BYTES.get() < 8 * source.len(),
-            "{} bytes scanned for {} source bytes",
-            SCANNED_BYTES.get(),
-            source.len()
-        );
+        let scanned = SCANNED_BYTES.get();
+        assert!(scanned > 0 && scanned < 8 * source.len());
+
+        // Longer tokens, comment text and unrelated gaps must not add work.
+        let padded = source
+            .replace("item", "longer_item")
+            .replace("()", "(a,    b)");
+        SCANNED_BYTES.set(0);
+        format_text(Path::new("sample.ts"), &padded, &config).unwrap();
+        assert_eq!(SCANNED_BYTES.get(), scanned);
 
         let mut config = FormatConfig::default();
         config.rules.comment_spacing = false;

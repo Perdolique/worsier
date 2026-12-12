@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::ffi::CString;
@@ -259,25 +260,60 @@ fn run_args(args: &Args) -> Result<i32> {
         return Ok(0);
     }
 
+    let jobs = prepare_jobs(
+        args,
+        candidates,
+        explicit_config.as_deref(),
+        explicit_single_file,
+    )?;
+    reject_duplicate_job_targets(&jobs)?;
+    run_jobs(args, &jobs)
+}
+
+fn prepare_jobs(
+    args: &Args,
+    candidates: Vec<Candidate>,
+    explicit_config: Option<&LoadedConfig>,
+    explicit_single_file: bool,
+) -> Result<Vec<Job>> {
+    // Two batches hide open latency without sending every worker to the
+    // filesystem at once. For small inputs scheduling costs more than it saves.
+    const PARALLEL_OPEN_MIN: usize = 128;
+    let shared = explicit_config.filter(|loaded| loaded.ignore.is_empty());
+    if let Some(loaded) = shared
+        && args.threads.is_none()
+        && candidates.len() >= PARALLEL_OPEN_MIN
+    {
+        let batch = candidates.len() / 2;
+        let pending = candidates
+            .into_par_iter()
+            .with_min_len(batch)
+            .map(|candidate| Job::new(candidate.path, &loaded.config))
+            .collect::<Vec<Result<Job>>>();
+        // Report the first failure in path order, even when a later file finished first.
+        return pending.into_iter().collect();
+    }
     let mut config_cache = ConfigCache::default();
-    let mut jobs = Vec::new();
+    let mut jobs = if explicit_single_file || shared.is_some() {
+        Vec::with_capacity(candidates.len())
+    } else {
+        Vec::new()
+    };
     for candidate in candidates {
-        let loaded = match &explicit_config {
-            Some(config) => Arc::clone(config),
-            None => config_cache.discover(&candidate.path, args.no_verify)?,
+        let discovered;
+        let loaded = if let Some(config) = explicit_config {
+            config
+        } else {
+            discovered = config_cache.discover(&candidate.path, args.no_verify)?;
+            &discovered
         };
         if candidate.discovered && loaded.is_ignored(&candidate.path)? {
             continue;
         }
-        jobs.push(Job {
-            identity: identify_source_path(&candidate.path)?,
-            path: candidate.path,
-            config: Arc::clone(&loaded.config),
-        });
+        jobs.push(Job::new(candidate.path, &loaded.config)?);
     }
 
-    reject_duplicate_job_targets(&jobs)?;
-    run_jobs(args, &jobs)
+    Ok(jobs)
 }
 
 fn run_jobs(args: &Args, jobs: &[Job]) -> Result<i32> {
@@ -298,6 +334,8 @@ fn run_jobs(args: &Args, jobs: &[Job]) -> Result<i32> {
             .num_threads(threads)
             .build()?
             .install(run)
+    } else if jobs.len() <= 1 {
+        jobs.iter().map(|job| format_job(job, mode)).collect()
     } else {
         run()
     };
@@ -456,11 +494,20 @@ fn collect_files(paths: &[PathBuf]) -> Result<Vec<Candidate>> {
 fn identify_source_path(path: &Path) -> Result<FileIdentity> {
     let file = open_read_only_no_follow(path)
         .with_context(|| format!("failed to open {}", escaped_path(path)))?;
+    source_identity(&file)?
+        .with_context(|| format!("{} changed while it was being opened", escaped_path(path)))
+}
+
+fn source_identity(file: &File) -> io::Result<Option<FileIdentity>> {
     let metadata = file.metadata()?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        bail!("{} changed while it was being opened", escaped_path(path));
+        return Ok(None);
     }
-    Ok(file_identity(&file)?)
+    #[cfg(unix)]
+    let identity = file_identity_from_metadata(&metadata);
+    #[cfg(windows)]
+    let identity = file_identity(file)?;
+    Ok(Some(identity))
 }
 
 fn load_discovered_config(file: &Path, no_verify: bool) -> Result<Arc<ResolvedConfig>> {
@@ -622,8 +669,21 @@ struct Job {
     identity: FileIdentity,
 }
 
+impl Job {
+    fn new(path: PathBuf, config: &Arc<ResolvedConfig>) -> Result<Self> {
+        Ok(Self {
+            identity: identify_source_path(&path)?,
+            path,
+            config: Arc::clone(config),
+        })
+    }
+}
+
 fn reject_duplicate_job_targets(jobs: &[Job]) -> Result<()> {
-    let mut paths_by_identity = HashMap::new();
+    if jobs.len() < 2 {
+        return Ok(());
+    }
+    let mut paths_by_identity = HashMap::with_capacity(jobs.len());
     for job in jobs {
         if let Some(existing) = paths_by_identity.insert(job.identity, &job.path) {
             bail!(
@@ -692,9 +752,7 @@ fn open_validated_source(path: &Path, identity: FileIdentity, writable: bool) ->
         open_read_only_no_follow(path)
     }
     .with_context(|| format!("failed to open {}", escaped_path(path)))?;
-    let metadata = file.metadata()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || file_identity(&file)? != identity
-    {
+    if source_identity(&file)? != Some(identity) {
         bail!(
             "{} changed while it was being formatted; no changes were written",
             escaped_path(path)
@@ -963,16 +1021,21 @@ fn replace_file_windows(
     Ok(())
 }
 
-fn escaped_path(path: &Path) -> String {
-    let mut escaped = String::new();
-    for character in path.to_string_lossy().chars() {
+fn escaped_path(path: &Path) -> Cow<'_, str> {
+    let path = path.to_string_lossy();
+    let Some(start) = path.find(char::is_control) else {
+        return path;
+    };
+    let mut escaped = String::with_capacity(path.len());
+    escaped.push_str(&path[..start]);
+    for character in path[start..].chars() {
         if character.is_control() {
             escaped.extend(character.escape_default());
         } else {
             escaped.push(character);
         }
     }
-    escaped
+    Cow::Owned(escaped)
 }
 
 #[cfg(test)]
@@ -1081,10 +1144,54 @@ mod tests {
 
     #[test]
     fn diagnostic_paths_escape_terminal_control_characters() {
+        assert!(matches!(
+            escaped_path(std::path::Path::new("src/🦀.ts")),
+            std::borrow::Cow::Borrowed("src/🦀.ts")
+        ));
         assert_eq!(
-            escaped_path(std::path::Path::new("source\u{1b}[31m.ts")),
-            "source\\u{1b}[31m.ts"
+            escaped_path(std::path::Path::new("🦀\u{1b}[31m\n\u{85}.ts")),
+            "🦀\\u{1b}[31m\\n\\u{85}.ts"
         );
+    }
+
+    #[test]
+    fn source_identity_uses_the_open_regular_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = fs::File::create(directory.path().join("source.ts")).unwrap();
+        assert_eq!(
+            super::source_identity(&file).unwrap(),
+            Some(super::file_identity(&file).unwrap())
+        );
+        #[cfg(unix)]
+        {
+            let folder = fs::File::open(directory.path()).unwrap();
+            assert_eq!(super::source_identity(&folder).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn parallel_open_reports_the_first_missing_file_in_path_order() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let args = super::Args::try_parse_from(["worsier", "--check", "."]).unwrap();
+        let config = super::load_default_config(directory.path(), false).unwrap();
+        let candidates = (0..256)
+            .map(|index| {
+                let path = directory.path().join(format!("source-{index:03}.ts"));
+                if !matches!(index, 1 | 150) {
+                    fs::write(&path, "").unwrap();
+                }
+                super::Candidate {
+                    path,
+                    discovered: true,
+                }
+            })
+            .collect();
+        let error = super::prepare_jobs(&args, candidates, Some(&config), false)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("source-001.ts"), "{error}");
     }
 
     #[test]
