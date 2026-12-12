@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "worsier-benchmark"
-version = "3.10.2"
+version = "3.10.3"
 dependencies = [
  "criterion",
  "worsier-formatter",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "worsier-cli"
-version = "3.10.2"
+version = "3.10.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "worsier-formatter"
-version = "3.10.2"
+version = "3.10.3"
 dependencies = [
  "memchr",
  "oxc_allocator",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "worsier-napi"
-version = "3.10.2"
+version = "3.10.3"
 dependencies = [
  "napi",
  "napi-build",
