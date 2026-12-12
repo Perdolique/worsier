@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.10.3](https://github.com/Perdolique/worsier/compare/v3.10.2...v3.10.3) (2026-12-12)
+
+
+### Performance Improvements
+
+* **cli:** batch file checks for large inputs ([65f4a9a](https://github.com/Perdolique/worsier/commit/65f4a9a14423e31567f1eda5516e1e838c85a676))
+* **formatter:** reuse parses and layout work ([07476ef](https://github.com/Perdolique/worsier/commit/07476ef0c19cd93c7e9962c81fd5be29aff037f6))
+
 ## [3.10.2](https://github.com/Perdolique/worsier/compare/v3.10.1...v3.10.2) (2026-11-24)
 
 
